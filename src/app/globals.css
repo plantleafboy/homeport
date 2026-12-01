@@ -1,0 +1,88 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --background: #FBF9F5;
+  --foreground: #1F2023;
+  --surface-card: #FFFFFF;
+  --border-subtle: #E8E5DF;
+  --text-muted: #73716B;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0F1012;
+    --foreground: #EDEDED;
+    --surface-card: #16181B;
+    --border-subtle: #24272C;
+    --text-muted: #8E9299;
+  }
+}
+
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Custom minimal scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(140, 140, 140, 0.2);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(140, 140, 140, 0.4);
+}
+
+/* Reader article typography enhancements */
+.reader-content p {
+  margin-bottom: 1.25em;
+  line-height: 1.8;
+}
+
+.reader-content h1, .reader-content h2, .reader-content h3, .reader-content h4 {
+  font-weight: 700;
+  margin-top: 1.5em;
+  margin-bottom: 0.6em;
+  line-height: 1.35;
+}
+
+.reader-content blockquote {
+  border-left-width: 3px;
+  padding-left: 1rem;
+  margin: 1.5em 0;
+  font-style: italic;
+  opacity: 0.85;
+}
+
+.reader-content ul, .reader-content ol {
+  margin-left: 1.5rem;
+  margin-bottom: 1.25em;
+}
+
+.reader-content li {
+  margin-bottom: 0.35em;
+}
+
+.reader-content a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  opacity: 0.9;
+}
+
+.reader-content a:hover {
+  opacity: 1;
+}

@@ -1,0 +1,920 @@
+import { DatabaseSync } from 'node:sqlite';
+import path from 'node:path';
+import fs from 'node:fs';
+import { Category, CategoryTheme, InboxSource, Newsletter } from '@/types';
+
+const DATA_DIR = path.join(process.cwd(), 'data');
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+const DB_PATH = path.join(DATA_DIR, 'homeport.db');
+
+// Singleton database instance
+let dbInstance: DatabaseSync | null = null;
+
+export function getDatabase(): DatabaseSync {
+  if (!dbInstance) {
+    dbInstance = new DatabaseSync(DB_PATH);
+    initializeSchema(dbInstance);
+  }
+  return dbInstance;
+}
+
+function initializeSchema(db: DatabaseSync) {
+  // Inbox Sources
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS inbox_sources (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT 'imap',
+      host TEXT NOT NULL,
+      port INTEGER NOT NULL DEFAULT 993,
+      secure INTEGER NOT NULL DEFAULT 1,
+      username TEXT NOT NULL,
+      password TEXT NOT NULL,
+      last_synced_at TEXT,
+      last_uid INTEGER DEFAULT 0,
+      status TEXT DEFAULT 'idle',
+      last_error TEXT,
+      is_active INTEGER DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  // Categories
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS categories (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      description TEXT,
+      color TEXT NOT NULL,
+      sort_order INTEGER DEFAULT 0
+    );
+  `);
+
+  // Category Themes (Dynamic AI generated styling)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS category_themes (
+      id TEXT PRIMARY KEY,
+      category_id TEXT NOT NULL UNIQUE,
+      theme_name TEXT NOT NULL,
+      palette TEXT NOT NULL,
+      typography TEXT NOT NULL,
+      styling TEXT NOT NULL,
+      user_prompt TEXT,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  // Newsletters
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS newsletters (
+      id TEXT PRIMARY KEY,
+      inbox_source_id TEXT,
+      category_id TEXT,
+      sender_name TEXT NOT NULL,
+      sender_email TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      snippet TEXT NOT NULL,
+      received_at TEXT NOT NULL,
+      raw_html TEXT NOT NULL,
+      clean_html TEXT NOT NULL,
+      reading_time_mins INTEGER DEFAULT 3,
+      is_archived INTEGER DEFAULT 0,
+      archived_at TEXT,
+      expires_at TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  // Settings
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `);
+
+  // Migrate inbox_sources schema for OAuth if columns are missing
+  try {
+    const tableInfo = db.prepare("PRAGMA table_info(inbox_sources)").all() as Array<{ name: string }>;
+    const columnNames = new Set(tableInfo.map(c => c.name));
+
+    if (!columnNames.has('auth_type')) {
+      db.exec("ALTER TABLE inbox_sources ADD COLUMN auth_type TEXT DEFAULT 'imap'");
+    }
+    if (!columnNames.has('access_token')) {
+      db.exec("ALTER TABLE inbox_sources ADD COLUMN access_token TEXT");
+    }
+    if (!columnNames.has('refresh_token')) {
+      db.exec("ALTER TABLE inbox_sources ADD COLUMN refresh_token TEXT");
+    }
+    if (!columnNames.has('token_expires_at')) {
+      db.exec("ALTER TABLE inbox_sources ADD COLUMN token_expires_at TEXT");
+    }
+    if (!columnNames.has('account_id')) {
+      db.exec("ALTER TABLE inbox_sources ADD COLUMN account_id TEXT");
+    }
+  } catch (migErr) {
+    console.warn('Migration warning:', migErr);
+  }
+
+  // Seed default data if empty
+  seedInitialData(db);
+}
+
+function seedInitialData(db: DatabaseSync) {
+  const catCountStmt = db.prepare('SELECT COUNT(*) as count FROM categories');
+  const catCount = (catCountStmt.get() as { count: number }).count;
+
+  if (catCount === 0) {
+    const defaultCategories: Category[] = [
+      { id: 'cat_tech', name: 'Technology', description: 'Computing, software, AI, and systems engineering', color: '#3B82F6', sort_order: 1 },
+      { id: 'cat_finance', name: 'Finance', description: 'Markets, macroeconomics, investing, and venture capital', color: '#10B981', sort_order: 2 },
+      { id: 'cat_environment', name: 'Environment', description: 'Climate solutions, clean energy, conservation, and ecology', color: '#059669', sort_order: 3 },
+      { id: 'cat_culture', name: 'Culture & Arts', description: 'Literature, philosophy, essays, and human perspectives', color: '#8B5CF6', sort_order: 4 },
+      { id: 'cat_science', name: 'Science', description: 'Astronomy, biology, physics, and medical breakthroughs', color: '#EC4899', sort_order: 5 },
+      { id: 'cat_design', name: 'Design', description: 'Typography, architecture, craft, and digital interfaces', color: '#F59E0B', sort_order: 6 },
+    ];
+
+    const insertCat = db.prepare(`
+      INSERT INTO categories (id, name, description, color, sort_order)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+
+    for (const cat of defaultCategories) {
+      insertCat.run(cat.id, cat.name, cat.description, cat.color, cat.sort_order);
+    }
+
+    // Default Themes
+    const defaultThemes: CategoryTheme[] = [
+      {
+        id: 'theme_tech',
+        category_id: 'cat_tech',
+        theme_name: 'Kyoto Cyber Minimalism',
+        palette: {
+          surface: '#0F1115',
+          card: '#161920',
+          textPrimary: '#E2E8F0',
+          textSecondary: '#94A3B8',
+          accent: '#38BDF8',
+          border: '#232936',
+          badgeBg: '#1E293B',
+          badgeText: '#7DD3FC'
+        },
+        typography: {
+          fontFamilyHeading: 'system-ui, -apple-system, sans-serif',
+          fontFamilyBody: 'ui-sans-serif, system-ui, sans-serif',
+          lineHeight: '1.75',
+          fontSizeBase: '16px',
+          letterSpacing: '-0.01em'
+        },
+        styling: {
+          cardRadius: '10px',
+          borderWidth: '1px',
+          cardShadow: '0 4px 20px rgba(0, 0, 0, 0.25)',
+          styleTag: 'Cyber Minimalist'
+        },
+        user_prompt: 'Clean dark mode with high contrast cyan accents and technical clarity',
+        updated_at: new Date().toISOString()
+      },
+      {
+        id: 'theme_finance',
+        category_id: 'cat_finance',
+        theme_name: 'London Financial Telegraph',
+        palette: {
+          surface: '#FDFBF7',
+          card: '#FFFFFF',
+          textPrimary: '#1E2229',
+          textSecondary: '#5A6270',
+          accent: '#0D7A5F',
+          border: '#E8E4DC',
+          badgeBg: '#E6F4EA',
+          badgeText: '#0B634D'
+        },
+        typography: {
+          fontFamilyHeading: 'Georgia, Cambria, serif',
+          fontFamilyBody: 'Georgia, serif',
+          lineHeight: '1.8',
+          fontSizeBase: '17px',
+          letterSpacing: '0'
+        },
+        styling: {
+          cardRadius: '4px',
+          borderWidth: '1px',
+          cardShadow: '0 2px 10px rgba(0, 0, 0, 0.04)',
+          styleTag: 'Editorial Broadside'
+        },
+        user_prompt: 'Classic high-credibility financial journal with warm ivory paper and emerald accents',
+        updated_at: new Date().toISOString()
+      },
+      {
+        id: 'theme_environment',
+        category_id: 'cat_environment',
+        theme_name: 'Verdant Solarpunk',
+        palette: {
+          surface: '#F4F7F4',
+          card: '#FFFFFF',
+          textPrimary: '#16281B',
+          textSecondary: '#4A6150',
+          accent: '#15803D',
+          border: '#D5E2D7',
+          badgeBg: '#DCFCE7',
+          badgeText: '#166534'
+        },
+        typography: {
+          fontFamilyHeading: 'system-ui, sans-serif',
+          fontFamilyBody: 'system-ui, sans-serif',
+          lineHeight: '1.7',
+          fontSizeBase: '16px',
+          letterSpacing: '0.01em'
+        },
+        styling: {
+          cardRadius: '12px',
+          borderWidth: '1px',
+          cardShadow: '0 3px 12px rgba(22, 101, 52, 0.06)',
+          styleTag: 'Earthy Botanical'
+        },
+        user_prompt: 'Fresh organic moss-green tones with crisp breathable spacing',
+        updated_at: new Date().toISOString()
+      },
+      {
+        id: 'theme_culture',
+        category_id: 'cat_culture',
+        theme_name: 'Mid-Century Literary Salon',
+        palette: {
+          surface: '#FAF7F2',
+          card: '#FFFFFF',
+          textPrimary: '#2D2825',
+          textSecondary: '#6B625B',
+          accent: '#9333EA',
+          border: '#E5DED5',
+          badgeBg: '#F3E8FF',
+          badgeText: '#6B21A8'
+        },
+        typography: {
+          fontFamilyHeading: 'Garamond, Baskerville, serif',
+          fontFamilyBody: 'Garamond, Georgia, serif',
+          lineHeight: '1.85',
+          fontSizeBase: '17.5px',
+          letterSpacing: '0.01em'
+        },
+        styling: {
+          cardRadius: '6px',
+          borderWidth: '1px',
+          cardShadow: '0 2px 8px rgba(0, 0, 0, 0.05)',
+          styleTag: 'Literary Press'
+        },
+        user_prompt: 'Refined serif typography on warm parchment with subtle purple ink',
+        updated_at: new Date().toISOString()
+      },
+      {
+        id: 'theme_science',
+        category_id: 'cat_science',
+        theme_name: 'Deep Cosmos Dark',
+        palette: {
+          surface: '#0B0D13',
+          card: '#131722',
+          textPrimary: '#EDF2F7',
+          textSecondary: '#A0AEC0',
+          accent: '#F43F5E',
+          border: '#1F2739',
+          badgeBg: '#2D1B2D',
+          badgeText: '#FDA4AF'
+        },
+        typography: {
+          fontFamilyHeading: 'system-ui, sans-serif',
+          fontFamilyBody: 'ui-sans-serif, system-ui, sans-serif',
+          lineHeight: '1.75',
+          fontSizeBase: '16px',
+          letterSpacing: '0'
+        },
+        styling: {
+          cardRadius: '8px',
+          borderWidth: '1px',
+          cardShadow: '0 4px 20px rgba(0, 0, 0, 0.4)',
+          styleTag: 'Observatory Nocturne'
+        },
+        user_prompt: 'Night sky deep indigo with rose nebular accents',
+        updated_at: new Date().toISOString()
+      },
+      {
+        id: 'theme_design',
+        category_id: 'cat_design',
+        theme_name: 'Swiss Modernist Grid',
+        palette: {
+          surface: '#F8F9FA',
+          card: '#FFFFFF',
+          textPrimary: '#0F172A',
+          textSecondary: '#64748B',
+          accent: '#EA580C',
+          border: '#E2E8F0',
+          badgeBg: '#FFEDD5',
+          badgeText: '#C2410C'
+        },
+        typography: {
+          fontFamilyHeading: 'Helvetica Neue, Arial, sans-serif',
+          fontFamilyBody: 'Helvetica Neue, Arial, sans-serif',
+          lineHeight: '1.65',
+          fontSizeBase: '16px',
+          letterSpacing: '-0.02em'
+        },
+        styling: {
+          cardRadius: '2px',
+          borderWidth: '1.5px',
+          cardShadow: 'none',
+          styleTag: 'International Typographic'
+        },
+        user_prompt: 'High clarity Swiss architectural minimalism with stark international orange punch',
+        updated_at: new Date().toISOString()
+      }
+    ];
+
+    const insertTheme = db.prepare(`
+      INSERT INTO category_themes (id, category_id, theme_name, palette, typography, styling, user_prompt, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const t of defaultThemes) {
+      insertTheme.run(
+        t.id,
+        t.category_id,
+        t.theme_name,
+        JSON.stringify(t.palette),
+        JSON.stringify(t.typography),
+        JSON.stringify(t.styling),
+        t.user_prompt,
+        t.updated_at
+      );
+    }
+  }
+
+  // Seed sample newsletters if empty
+  const nlCountStmt = db.prepare('SELECT COUNT(*) as count FROM newsletters');
+  const nlCount = (nlCountStmt.get() as { count: number }).count;
+
+  if (nlCount === 0) {
+    const now = new Date();
+    const oneYearLater = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
+
+    const sampleNewsletters: Newsletter[] = [
+      {
+        id: 'nl_sample_1',
+        inbox_source_id: null,
+        category_id: 'cat_tech',
+        sender_name: 'The Pragmatic Architect',
+        sender_email: 'digest@pragmaticengineer.com',
+        subject: 'Issue #184: Scaling High-Throughput SQLite and Local-First Architectures',
+        snippet: 'Exploring how embedded databases, edge execution, and zero-latency local caching are quietly replacing complex microservice tiers in modern web applications.',
+        received_at: new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString(),
+        raw_html: `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 24px; color: #222; background: #ffffff;">
+            <div style="border-bottom: 2px solid #3B82F6; padding-bottom: 12px; margin-bottom: 20px;">
+              <h1 style="color: #1e3a8a; font-size: 22px; margin: 0;">The Pragmatic Architect</h1>
+              <span style="color: #666; font-size: 13px;">Weekly digest of systems design & software craft</span>
+            </div>
+            <h2 style="font-size: 20px; line-height: 1.4;">Issue #184: Scaling High-Throughput SQLite and Local-First Architectures</h2>
+            <p>For two decades, web architectures defaulted to central multi-tenant relational clusters. Every click, read, and mutation traversed the public internet.</p>
+            <p>Today, a quiet renaissance is happening: <strong>Local-first computing</strong>. By putting synchronous embedded SQLite directly inside your process space, read latencies drop from 60 milliseconds to 80 microseconds.</p>
+            <blockquote style="border-left: 3px solid #3B82F6; margin: 16px 0; padding-left: 12px; color: #475569; font-style: italic;">
+              "The fastest network round-trip is the one you never make."
+            </blockquote>
+            <p>In this issue, we explore synchronous WAL mode, virtualized feed windowing, and how edge devices are becoming resilient self-sufficient hubs.</p>
+            <p style="font-size: 12px; color: #888; margin-top: 32px; border-top: 1px solid #eee; padding-top: 12px;">
+              You are receiving this because you subscribed to The Pragmatic Architect. Unsubscribe link enclosed.
+            </p>
+          </div>
+        `,
+        clean_html: `
+          <h3>The Renaissance of Embedded Systems</h3>
+          <p>For two decades, software architectures defaulted to monolithic cloud databases. Every navigation and keystroke required round-tripping across public networks.</p>
+          <p>Today, local-first computing is turning this assumption upside down. By pairing synchronous embedded storage like SQLite with asynchronous delta-synchronization, client interfaces achieve instant 60fps responsiveness without sacrificing data persistence.</p>
+          <blockquote>The fastest network round-trip is the one you never make.</blockquote>
+          <p>When combined with virtualized list rendering, modern web applications can comfortably browse through hundreds of thousands of historical publications without dropping a single frame.</p>
+        `,
+        reading_time_mins: 4,
+        is_archived: false,
+        archived_at: null,
+        expires_at: oneYearLater,
+        created_at: now.toISOString()
+      },
+      {
+        id: 'nl_sample_2',
+        inbox_source_id: null,
+        category_id: 'cat_finance',
+        sender_name: 'Macro Capital Perspectives',
+        sender_email: 'research@macrocap.com',
+        subject: 'Global Liquidity Flows & Central Bank Balance Sheet Normalization',
+        snippet: 'A comprehensive review of cross-border capital reallocation, sovereign debt yields, and the changing dynamics of inflation resilience.',
+        received_at: new Date(now.getTime() - 6 * 60 * 60 * 1000).toISOString(),
+        raw_html: `
+          <div style="font-family: Georgia, serif; max-width: 600px; margin: auto; padding: 24px; color: #1a1a1a; background: #fffcf8;">
+            <div style="text-align: center; border-bottom: 1px solid #d4af37; padding-bottom: 16px; margin-bottom: 24px;">
+              <h2 style="font-size: 24px; letter-spacing: 1px; margin: 0; text-transform: uppercase;">Macro Capital Perspectives</h2>
+              <small style="color: #777;">Institutional Market Memo • Vol. 42</small>
+            </div>
+            <h3 style="font-size: 19px;">Global Liquidity Flows & Yield Curve Dynamics</h3>
+            <p>Over the past month, sovereign bond markets have witnessed unprecedented yield divergence. As major central banks maneuver interest rate adjustments, institutional liquidity has begun rotating toward tangible assets and defensive cash flows.</p>
+            <p>Key indicators suggest that the traditional equity-bond correlation is undergoing structural recalibration. Investors should monitor real yields and credit spread widening in benchmark corporate indices.</p>
+            <div style="background: #f4efe6; padding: 14px; border-radius: 4px; margin: 20px 0;">
+              <strong>Strategic Takeaway:</strong> Maintain a disciplined cash allocation while identifying asymmetric value in undervalued defensive sectors.
+            </div>
+          </div>
+        `,
+        clean_html: `
+          <h3>Global Liquidity Flows & Yield Curve Dynamics</h3>
+          <p>Over the past month, sovereign bond markets have witnessed notable yield divergence. As central banks calibrate monetary policy, institutional capital is systematically rotating toward high-quality balance sheets and inflation-protected assets.</p>
+          <p>Key indicators highlight a breakdown in traditional 60/40 correlation patterns, placing a premium on capital preservation and defensive cash flow stability.</p>
+          <blockquote>Maintain a disciplined allocation while identifying asymmetric value in cash-flow resilient sectors.</blockquote>
+        `,
+        reading_time_mins: 5,
+        is_archived: true,
+        archived_at: now.toISOString(),
+        expires_at: null, // Preserved permanently!
+        created_at: now.toISOString()
+      },
+      {
+        id: 'nl_sample_3',
+        inbox_source_id: null,
+        category_id: 'cat_environment',
+        sender_name: 'Ecology & Climate Frontier',
+        sender_email: 'dispatch@earthfrontier.org',
+        subject: 'Next-Gen Geothermal & Grid-Scale Battery Storage in 2026',
+        snippet: 'Deep drilling breakthroughs are opening vast baseload clean energy potential, while sodium-ion batteries scale to stabilize renewable grids.',
+        received_at: new Date(now.getTime() - 14 * 60 * 60 * 1000).toISOString(),
+        raw_html: `
+          <div style="font-family: -apple-system, sans-serif; max-width: 600px; margin: auto; padding: 24px; color: #1e293b; background: #ffffff;">
+            <div style="background: #ecfdf5; padding: 12px 18px; border-radius: 8px; margin-bottom: 20px;">
+              <span style="color: #065f46; font-weight: bold;">🌱 Earth Frontier Dispatch #92</span>
+            </div>
+            <h2 style="color: #047857; margin-top: 0;">Next-Gen Geothermal & Grid-Scale Battery Storage</h2>
+            <p>Baseload renewable energy has long been the missing pillar of decarbonization. Unlike intermittent wind and solar, enhanced geothermal systems (EGS) produce continuous power 24/7 with zero fuel costs.</p>
+            <p>Simultaneously, stationary sodium-ion grid batteries have reached commercial parity, eliminating reliance on scarce lithium and cobalt for utility storage projects.</p>
+          </div>
+        `,
+        clean_html: `
+          <h3>Unlocking Baseload Clean Energy</h3>
+          <p>Baseload renewable generation represents the critical bridge to a fully decarbonized energy grid. Enhanced geothermal systems (EGS) leverage horizontal drilling advancements to tap supercritical heat miles beneath the earth's crust.</p>
+          <p>Coupled with commercial sodium-ion grid storage, energy systems can now smooth out seasonal variability with abundant, non-toxic materials.</p>
+        `,
+        reading_time_mins: 3,
+        is_archived: false,
+        archived_at: null,
+        expires_at: oneYearLater,
+        created_at: now.toISOString()
+      },
+      {
+        id: 'nl_sample_4',
+        inbox_source_id: null,
+        category_id: 'cat_design',
+        sender_name: 'Form & Function Journal',
+        sender_email: 'editor@formfunction.design',
+        subject: 'Crafting Tactile Digital Interfaces: The Return of Weight and Texture',
+        snippet: 'Why the era of sterile flat design is giving way to subtle physicality, deliberate micro-interactions, and poetic visual restraint.',
+        received_at: new Date(now.getTime() - 28 * 60 * 60 * 1000).toISOString(),
+        raw_html: `
+          <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: auto; padding: 30px; color: #111; background: #fafafa;">
+            <h1 style="font-size: 26px; font-weight: 800; letter-spacing: -0.5px; border-bottom: 3px solid #111; padding-bottom: 12px;">FORM & FUNCTION</h1>
+            <p style="font-size: 14px; text-transform: uppercase; letter-spacing: 1px; color: #888;">Design Review • Autumn Edition</p>
+            <h2 style="font-size: 20px; font-weight: 600;">The Return of Tactile Restraint</h2>
+            <p>For more than a decade, software design chased hyper-flat homogeneity. Every screen felt frictionless, but also weightless and forgettable.</p>
+            <p>We are now seeing the emergence of organic, respectful digital interfaces: thoughtful typography, deliberate pauses, and iconography rooted in cultural history, such as auspicious cloud motifs and ink strokes.</p>
+          </div>
+        `,
+        clean_html: `
+          <h3>The Return of Tactile Restraint</h3>
+          <p>For more than a decade, digital design championed sterile minimalism. While clean, interfaces stripped away human touch and deliberate friction.</p>
+          <p>Today's most resonant tools combine the quiet serenity of wabi-sabi with high-performance modern engineering. Icons carry cultural depth, typography invites slow reading, and software feels like a trusted instrument rather than a notification casino.</p>
+        `,
+        reading_time_mins: 3,
+        is_archived: false,
+        archived_at: null,
+        expires_at: oneYearLater,
+        created_at: now.toISOString()
+      }
+    ];
+
+    const insertNl = db.prepare(`
+      INSERT INTO newsletters (
+        id, inbox_source_id, category_id, sender_name, sender_email,
+        subject, snippet, received_at, raw_html, clean_html,
+        reading_time_mins, is_archived, archived_at, expires_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const nl of sampleNewsletters) {
+      insertNl.run(
+        nl.id,
+        nl.inbox_source_id,
+        nl.category_id,
+        nl.sender_name,
+        nl.sender_email,
+        nl.subject,
+        nl.snippet,
+        nl.received_at,
+        nl.raw_html,
+        nl.clean_html,
+        nl.reading_time_mins,
+        nl.is_archived ? 1 : 0,
+        nl.archived_at,
+        nl.expires_at,
+        nl.created_at
+      );
+    }
+  }
+}
+
+// Queries
+export function getNewsletters(options: {
+  categoryId?: string;
+  isArchived?: boolean;
+  search?: string;
+  sourceIds?: string[];
+  limit?: number;
+  offset?: number;
+} = {}): Newsletter[] {
+  const db = getDatabase();
+  const conditions: string[] = [];
+  const params: (string | number)[] = [];
+
+  if (options.categoryId && options.categoryId !== 'all') {
+    conditions.push('n.category_id = ?');
+    params.push(options.categoryId);
+  }
+
+  if (options.isArchived !== undefined) {
+    conditions.push('n.is_archived = ?');
+    params.push(options.isArchived ? 1 : 0);
+  }
+
+  if (options.sourceIds && options.sourceIds.length > 0) {
+    const includesSample = options.sourceIds.includes('sample');
+    const realSourceIds = options.sourceIds.filter(s => s !== 'sample');
+
+    if (realSourceIds.length > 0 && includesSample) {
+      const placeholders = realSourceIds.map(() => '?').join(',');
+      conditions.push(`(n.inbox_source_id IN (${placeholders}) OR n.inbox_source_id IS NULL)`);
+      params.push(...realSourceIds);
+    } else if (realSourceIds.length > 0) {
+      const placeholders = realSourceIds.map(() => '?').join(',');
+      conditions.push(`n.inbox_source_id IN (${placeholders})`);
+      params.push(...realSourceIds);
+    } else if (includesSample) {
+      conditions.push('n.inbox_source_id IS NULL');
+    }
+  }
+
+  if (options.search) {
+    conditions.push('(n.subject LIKE ? OR n.sender_name LIKE ? OR n.snippet LIKE ?)');
+    const searchTerm = `%${options.search}%`;
+    params.push(searchTerm, searchTerm, searchTerm);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const limit = options.limit || 50;
+  const offset = options.offset || 0;
+
+  params.push(limit, offset);
+
+  const stmt = db.prepare(`
+    SELECT n.*, c.name as category_name, s.name as source_name
+    FROM newsletters n
+    LEFT JOIN categories c ON n.category_id = c.id
+    LEFT JOIN inbox_sources s ON n.inbox_source_id = s.id
+    ${whereClause}
+    ORDER BY n.received_at DESC
+    LIMIT ? OFFSET ?
+  `);
+
+  const rows = stmt.all(...params) as Array<Record<string, unknown>>;
+  return rows.map(r => ({
+    ...r,
+    is_archived: Boolean(r.is_archived)
+  })) as unknown as Newsletter[];
+}
+
+export function getNewsletterById(id: string): Newsletter | null {
+  const db = getDatabase();
+  const stmt = db.prepare(`
+    SELECT n.*, c.name as category_name
+    FROM newsletters n
+    LEFT JOIN categories c ON n.category_id = c.id
+    WHERE n.id = ?
+  `);
+  const row = stmt.get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    ...row,
+    is_archived: Boolean(row.is_archived)
+  } as unknown as Newsletter;
+}
+
+export function toggleArchive(id: string): { isArchived: boolean; expiresAt: string | null } | null {
+  const db = getDatabase();
+  const current = getNewsletterById(id);
+  if (!current) return null;
+
+  const newArchived = !current.is_archived;
+  const now = new Date().toISOString();
+  
+  // If archived, expires_at is null (never deleted).
+  // If unarchived, expires_at is restored to received_at + 365 days.
+  let expiresAt: string | null = null;
+  if (!newArchived) {
+    const receivedDate = new Date(current.received_at);
+    expiresAt = new Date(receivedDate.getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
+  }
+
+  const stmt = db.prepare(`
+    UPDATE newsletters
+    SET is_archived = ?,
+        archived_at = ?,
+        expires_at = ?
+    WHERE id = ?
+  `);
+
+  stmt.run(newArchived ? 1 : 0, newArchived ? now : null, expiresAt, id);
+  return { isArchived: newArchived, expiresAt };
+}
+
+export function purgeExpiredNewsletters(): number {
+  const db = getDatabase();
+  const now = new Date().toISOString();
+  const stmt = db.prepare(`
+    DELETE FROM newsletters
+    WHERE is_archived = 0
+      AND expires_at IS NOT NULL
+      AND expires_at < ?
+  `);
+  const result = stmt.run(now);
+  return Number(result.changes ?? 0);
+}
+
+export function getCategories(): Category[] {
+  const db = getDatabase();
+  const stmt = db.prepare('SELECT * FROM categories ORDER BY sort_order ASC');
+  return stmt.all() as unknown as Category[];
+}
+
+export function getCategoryThemes(): Record<string, CategoryTheme> {
+  const db = getDatabase();
+  const stmt = db.prepare('SELECT * FROM category_themes');
+  const rows = stmt.all() as Array<Record<string, unknown>>;
+  const map: Record<string, CategoryTheme> = {};
+  for (const r of rows) {
+    map[r.category_id as string] = {
+      id: r.id as string,
+      category_id: r.category_id as string,
+      theme_name: r.theme_name as string,
+      palette: JSON.parse(r.palette as string),
+      typography: JSON.parse(r.typography as string),
+      styling: JSON.parse(r.styling as string),
+      user_prompt: (r.user_prompt as string) || null,
+      updated_at: r.updated_at as string
+    };
+  }
+  return map;
+}
+
+export function updateCategoryTheme(
+  categoryId: string,
+  themeData: {
+    themeName: string;
+    palette: unknown;
+    typography: unknown;
+    styling: unknown;
+    userPrompt?: string;
+  }
+) {
+  const db = getDatabase();
+  const now = new Date().toISOString();
+  const id = `theme_${categoryId}`;
+
+  const stmt = db.prepare(`
+    INSERT INTO category_themes (id, category_id, theme_name, palette, typography, styling, user_prompt, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(category_id) DO UPDATE SET
+      theme_name = excluded.theme_name,
+      palette = excluded.palette,
+      typography = excluded.typography,
+      styling = excluded.styling,
+      user_prompt = excluded.user_prompt,
+      updated_at = excluded.updated_at
+  `);
+
+  stmt.run(
+    id,
+    categoryId,
+    themeData.themeName,
+    JSON.stringify(themeData.palette),
+    JSON.stringify(themeData.typography),
+    JSON.stringify(themeData.styling),
+    themeData.userPrompt || null,
+    now
+  );
+}
+
+export function getInboxSources(): InboxSource[] {
+  const db = getDatabase();
+  const stmt = db.prepare('SELECT * FROM inbox_sources ORDER BY created_at DESC');
+  const rows = stmt.all() as Array<Record<string, unknown>>;
+  return rows.map(r => ({
+    ...r,
+    auth_type: (r.auth_type as 'oauth' | 'imap') || 'imap',
+    secure: Boolean(r.secure),
+    is_active: Boolean(r.is_active),
+    password: undefined, // never leak password
+    access_token: undefined, // never leak raw token to frontend
+    refresh_token: undefined
+  })) as unknown as InboxSource[];
+}
+
+export function getInboxSourceForSync(id: string): InboxSource | null {
+  const db = getDatabase();
+  const stmt = db.prepare('SELECT * FROM inbox_sources WHERE id = ?');
+  const row = stmt.get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    ...row,
+    auth_type: (row.auth_type as 'oauth' | 'imap') || 'imap',
+    secure: Boolean(row.secure),
+    is_active: Boolean(row.is_active)
+  } as unknown as InboxSource;
+}
+
+export function getSetting(key: string): string | null {
+  const db = getDatabase();
+  const stmt = db.prepare('SELECT value FROM settings WHERE key = ?');
+  const row = stmt.get(key) as { value: string } | undefined;
+  return row ? row.value : null;
+}
+
+export function setSetting(key: string, value: string): void {
+  const db = getDatabase();
+  const stmt = db.prepare(`
+    INSERT INTO settings (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `);
+  stmt.run(key, value);
+}
+
+export function saveOAuthSource(data: {
+  id?: string;
+  name: string;
+  provider: 'gmail' | 'outlook';
+  username: string;
+  accessToken: string;
+  refreshToken?: string;
+  tokenExpiresAt?: string;
+  accountId?: string;
+}): string {
+  const db = getDatabase();
+  const id = data.id || `inbox_${data.provider}_${Date.now()}`;
+  const now = new Date().toISOString();
+
+  const stmt = db.prepare(`
+    INSERT INTO inbox_sources (
+      id, name, provider, auth_type, host, port, secure, username, password,
+      access_token, refresh_token, token_expires_at, account_id,
+      status, is_active, created_at
+    ) VALUES (?, ?, ?, 'oauth', ?, 993, 1, ?, '', ?, ?, ?, ?, 'idle', 1, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      access_token = excluded.access_token,
+      refresh_token = CASE WHEN excluded.refresh_token IS NOT NULL AND excluded.refresh_token != '' THEN excluded.refresh_token ELSE inbox_sources.refresh_token END,
+      token_expires_at = excluded.token_expires_at,
+      status = 'idle',
+      last_error = NULL
+  `);
+
+  stmt.run(
+    id,
+    data.name,
+    data.provider,
+    data.provider === 'gmail' ? 'imap.gmail.com' : 'outlook.office365.com',
+    data.username,
+    data.accessToken,
+    data.refreshToken || null,
+    data.tokenExpiresAt || null,
+    data.accountId || null,
+    now
+  );
+
+  return id;
+}
+
+export function updateOAuthTokens(id: string, accessToken: string, refreshToken?: string, expiresAt?: string) {
+  const db = getDatabase();
+  if (refreshToken) {
+    const stmt = db.prepare(`
+      UPDATE inbox_sources
+      SET access_token = ?, refresh_token = ?, token_expires_at = ?
+      WHERE id = ?
+    `);
+    stmt.run(accessToken, refreshToken, expiresAt || null, id);
+  } else {
+    const stmt = db.prepare(`
+      UPDATE inbox_sources
+      SET access_token = ?, token_expires_at = ?
+      WHERE id = ?
+    `);
+    stmt.run(accessToken, expiresAt || null, id);
+  }
+}
+
+export function saveInboxSource(source: Omit<InboxSource, 'id' | 'created_at' | 'status' | 'last_synced_at' | 'last_uid' | 'last_error'> & { id?: string }): string {
+  const db = getDatabase();
+  const id = source.id || `inbox_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const now = new Date().toISOString();
+
+  const stmt = db.prepare(`
+    INSERT INTO inbox_sources (id, name, provider, host, port, secure, username, password, status, is_active, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      provider = excluded.provider,
+      host = excluded.host,
+      port = excluded.port,
+      secure = excluded.secure,
+      username = excluded.username,
+      password = CASE WHEN excluded.password != '' THEN excluded.password ELSE inbox_sources.password END,
+      is_active = excluded.is_active
+  `);
+
+  stmt.run(
+    id,
+    source.name,
+    source.provider,
+    source.host || '',
+    source.port || 993,
+    source.secure ? 1 : 0,
+    source.username,
+    source.password || '',
+    source.is_active ? 1 : 0,
+    now
+  );
+
+  return id;
+}
+
+export function deleteInboxSource(id: string) {
+  const db = getDatabase();
+  const stmt = db.prepare('DELETE FROM inbox_sources WHERE id = ?');
+  stmt.run(id);
+}
+
+export function updateInboxSyncStatus(id: string, status: 'idle' | 'syncing' | 'error', lastError: string | null = null, lastUid?: number) {
+  const db = getDatabase();
+  const now = new Date().toISOString();
+  if (lastUid !== undefined) {
+    const stmt = db.prepare(`
+      UPDATE inbox_sources
+      SET status = ?, last_error = ?, last_synced_at = ?, last_uid = ?
+      WHERE id = ?
+    `);
+    stmt.run(status, lastError, now, lastUid, id);
+  } else {
+    const stmt = db.prepare(`
+      UPDATE inbox_sources
+      SET status = ?, last_error = ?, last_synced_at = ?
+      WHERE id = ?
+    `);
+    stmt.run(status, lastError, now, id);
+  }
+}
+
+export function insertNewsletter(nl: Omit<Newsletter, 'created_at'>): string {
+  const db = getDatabase();
+  const now = new Date().toISOString();
+  const stmt = db.prepare(`
+    INSERT INTO newsletters (
+      id, inbox_source_id, category_id, sender_name, sender_email,
+      subject, snippet, received_at, raw_html, clean_html,
+      reading_time_mins, is_archived, archived_at, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      category_id = excluded.category_id,
+      clean_html = excluded.clean_html
+  `);
+
+  stmt.run(
+    nl.id,
+    nl.inbox_source_id,
+    nl.category_id,
+    nl.sender_name,
+    nl.sender_email,
+    nl.subject,
+    nl.snippet,
+    nl.received_at,
+    nl.raw_html,
+    nl.clean_html,
+    nl.reading_time_mins,
+    nl.is_archived ? 1 : 0,
+    nl.archived_at,
+    nl.expires_at,
+    now
+  );
+
+  return nl.id;
+}
