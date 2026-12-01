@@ -161,16 +161,16 @@ function seedInitialData(db: DatabaseSync) {
       {
         id: 'theme_tech',
         category_id: 'cat_tech',
-        theme_name: 'Kyoto Cyber Minimalism',
+        theme_name: 'Monokai Dim',
         palette: {
-          surface: '#0F1115',
-          card: '#161920',
-          textPrimary: '#E2E8F0',
-          textSecondary: '#94A3B8',
-          accent: '#38BDF8',
-          border: '#232936',
-          badgeBg: '#1E293B',
-          badgeText: '#7DD3FC'
+          surface: '#24251F',
+          card: '#2D2E27',
+          textPrimary: '#F8F8F2',
+          textSecondary: '#C5C6B9',
+          accent: '#A6E22E',
+          border: '#49483E',
+          badgeBg: '#3A3B32',
+          badgeText: '#C7E879'
         },
         typography: {
           fontFamilyHeading: 'system-ui, -apple-system, sans-serif',
@@ -180,12 +180,12 @@ function seedInitialData(db: DatabaseSync) {
           letterSpacing: '-0.01em'
         },
         styling: {
-          cardRadius: '10px',
+          cardRadius: '8px',
           borderWidth: '1px',
-          cardShadow: '0 4px 20px rgba(0, 0, 0, 0.25)',
-          styleTag: 'Cyber Minimalist'
+          cardShadow: '0 4px 18px rgba(0, 0, 0, 0.22)',
+          styleTag: 'Monokai Editorial'
         },
-        user_prompt: 'Clean dark mode with high contrast cyan accents and technical clarity',
+        user_prompt: 'A slightly dimmed Monokai-inspired editorial dark theme with muted olive surfaces, readable warm ivory text, and restrained green accents',
         updated_at: new Date().toISOString()
       },
       {
@@ -1129,6 +1129,57 @@ function migrateCategories(db: DatabaseSync) {
       JSON.stringify(styling),
       null,
       new Date().toISOString()
+    );
+  }
+
+  // Replace the old Kyoto presets with the dim Monokai palette. Preserve other
+  // themes the user has generated or customized.
+  const monokaiPalette = {
+    surface: '#24251F',
+    card: '#2D2E27',
+    textPrimary: '#F8F8F2',
+    textSecondary: '#C5C6B9',
+    accent: '#A6E22E',
+    border: '#49483E',
+    badgeBg: '#3A3B32',
+    badgeText: '#C7E879'
+  };
+  const monokaiTypography = {
+    fontFamilyHeading: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    fontFamilyBody: 'system-ui, -apple-system, sans-serif',
+    lineHeight: '1.72',
+    fontSizeBase: '16px',
+    letterSpacing: '-0.01em'
+  };
+  const monokaiStyling = {
+    cardRadius: '8px',
+    borderWidth: '1px',
+    cardShadow: '0 4px 18px rgba(0, 0, 0, 0.22)',
+    styleTag: 'Monokai Editorial'
+  };
+
+  const legacyKyotoThemes = db.prepare(`
+    SELECT ct.category_id, c.name AS category_name
+    FROM category_themes ct
+    JOIN categories c ON c.id = ct.category_id
+    WHERE ct.theme_name = 'Kyoto Cyber Minimalism'
+       OR ct.theme_name LIKE '%Kyoto Moss & Bamboo'
+  `).all() as Array<{ category_id: string; category_name: string }>;
+
+  const replaceKyotoTheme = db.prepare(`
+    UPDATE category_themes
+    SET theme_name = ?, palette = ?, typography = ?, styling = ?, user_prompt = ?, updated_at = ?
+    WHERE category_id = ?
+  `);
+  for (const theme of legacyKyotoThemes) {
+    replaceKyotoTheme.run(
+      `${theme.category_name} • Monokai Dim`,
+      JSON.stringify(monokaiPalette),
+      JSON.stringify(monokaiTypography),
+      JSON.stringify(monokaiStyling),
+      'A slightly dimmed Monokai-inspired editorial dark theme',
+      new Date().toISOString(),
+      theme.category_id
     );
   }
 }

@@ -448,29 +448,29 @@ const PROCEDURAL_THEMES: Array<{
     }
   },
   {
-    name: 'Kyoto Moss & Bamboo',
+    name: 'Monokai Dim',
     palette: {
-      surface: '#F4F7F4',
-      card: '#FFFFFF',
-      textPrimary: '#17271B',
-      textSecondary: '#47634F',
-      accent: '#1D7A46',
-      border: '#D3E2D6',
-      badgeBg: '#E3F2E6',
-      badgeText: '#135932'
+      surface: '#24251F',
+      card: '#2D2E27',
+      textPrimary: '#F8F8F2',
+      textSecondary: '#C5C6B9',
+      accent: '#A6E22E',
+      border: '#49483E',
+      badgeBg: '#3A3B32',
+      badgeText: '#C7E879'
     },
     typography: {
-      fontFamilyHeading: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-      fontFamilyBody: '-apple-system, BlinkMacSystemFont, sans-serif',
-      lineHeight: '1.75',
-      fontSizeBase: '16.5px',
-      letterSpacing: '0.01em'
+      fontFamilyHeading: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+      fontFamilyBody: 'system-ui, -apple-system, sans-serif',
+      lineHeight: '1.72',
+      fontSizeBase: '16px',
+      letterSpacing: '-0.01em'
     },
     styling: {
-      cardRadius: '12px',
+      cardRadius: '8px',
       borderWidth: '1px',
-      cardShadow: '0 4px 14px rgba(23, 39, 27, 0.05)',
-      styleTag: 'Wabi-Sabi Organic'
+      cardShadow: '0 4px 18px rgba(0, 0, 0, 0.22)',
+      styleTag: 'Monokai Editorial'
     }
   },
   {
@@ -566,22 +566,22 @@ export async function generateThemeForCategory(
   if (userPrompt && userPrompt.trim().length > 0) {
     const prompt = userPrompt.toLowerCase();
     
+    if (prompt.includes('monokai')) {
+      return {
+        theme_name: `${categoryName} • Monokai Dim`,
+        palette: PROCEDURAL_THEMES[1].palette,
+        typography: PROCEDURAL_THEMES[1].typography,
+        styling: PROCEDURAL_THEMES[1].styling,
+        user_prompt: userPrompt
+      };
+    }
+
     if (prompt.includes('dark') || prompt.includes('cyber') || prompt.includes('terminal') || prompt.includes('night') || prompt.includes('hacker')) {
       return {
         theme_name: `${categoryName} • Cyber Terminal`,
         palette: PROCEDURAL_THEMES[2].palette,
         typography: PROCEDURAL_THEMES[2].typography,
         styling: PROCEDURAL_THEMES[2].styling,
-        user_prompt: userPrompt
-      };
-    }
-
-    if (prompt.includes('japan') || prompt.includes('zen') || prompt.includes('green') || prompt.includes('nature') || prompt.includes('bamboo')) {
-      return {
-        theme_name: `${categoryName} • Wabi-Sabi Moss`,
-        palette: PROCEDURAL_THEMES[1].palette,
-        typography: PROCEDURAL_THEMES[1].typography,
-        styling: PROCEDURAL_THEMES[1].styling,
         user_prompt: userPrompt
       };
     }
