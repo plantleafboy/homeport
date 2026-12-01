@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { X, Mail, Plus, Trash2, Key, Check, AlertCircle, Info, ExternalLink, ShieldCheck, Sparkles } from 'lucide-react';
+import { X, Mail, Plus, Trash2, Key, Check, AlertCircle, Info, ExternalLink, ShieldCheck, Sparkles, Filter } from 'lucide-react';
 import { InboxSource } from '@/types';
 import { ChineseCloudIcon } from './ChineseCloudIcon';
 
@@ -20,8 +20,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
-  // Active Tab: 'oauth' | 'imap' | 'keys'
-  const [activeTab, setActiveTab] = useState<'oauth' | 'imap' | 'keys'>('oauth');
+  // Active Tab: 'oauth' | 'imap' | 'keys' | 'filters' | 'ai'
+  const [activeTab, setActiveTab] = useState<'oauth' | 'imap' | 'keys' | 'filters' | 'ai'>('oauth');
 
   // OAuth Provider Status
   const [oauthProviders, setOauthProviders] = useState<{
@@ -48,19 +48,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [imapPassword, setImapPassword] = useState('');
   const [isSavingImap, setIsSavingImap] = useState(false);
 
+  // Newsletter refinement rules
+  const [includeSenders, setIncludeSenders] = useState('');
+  const [excludeSenders, setExcludeSenders] = useState('');
+  const [includeKeywords, setIncludeKeywords] = useState('');
+  const [excludeKeywords, setExcludeKeywords] = useState('');
+  const [gmailQuery, setGmailQuery] = useState('');
+  const [syncPeriodDays, setSyncPeriodDays] = useState('30');
+  const [syncMaxMessages, setSyncMaxMessages] = useState('100');
+  const [isSavingFilters, setIsSavingFilters] = useState(false);
+  const [isCleaning, setIsCleaning] = useState(false);
+
+  // Stream classifier (Ollama or Gemini)
+  const [aiProvider, setAiProvider] = useState<'ollama' | 'gemini'>('ollama');
+  const [aiBaseUrl, setAiBaseUrl] = useState('');
+  const [aiModel, setAiModel] = useState('');
+  const [aiWebModel, setAiWebModel] = useState('gemini-flash-lite-latest');
+  const [aiApiKey, setAiApiKey] = useState('');
+  const [aiHasKey, setAiHasKey] = useState(false);
+  const [isSavingAI, setIsSavingAI] = useState(false);
+  const [isCategorizing, setIsCategorizing] = useState(false);
+
   const fetchSourcesAndProviders = async () => {
     setIsLoading(true);
     try {
-      const [sourcesRes, providersRes] = await Promise.all([
+      const [sourcesRes, providersRes, filtersRes, aiRes] = await Promise.all([
         fetch('/api/inboxes'),
-        fetch('/api/auth/providers')
+        fetch('/api/auth/providers'),
+        fetch('/api/settings'),
+        fetch('/api/ai/config')
       ]);
 
       const sourcesData = await sourcesRes.json();
       const providersData = await providersRes.json();
+      const filtersData = await filtersRes.json();
+      const aiData = await aiRes.json();
 
       if (sourcesData.success) setSources(sourcesData.sources);
       if (providersData.success) setOauthProviders(providersData.providers);
+      if (aiData.success) {
+        setAiProvider(aiData.config?.provider === 'gemini' ? 'gemini' : 'ollama');
+        setAiBaseUrl(aiData.config?.baseUrl || '');
+        setAiModel(aiData.config?.model || '');
+        setAiWebModel(aiData.config?.webModel || 'gemini-flash-lite-latest');
+        setAiHasKey(Boolean(aiData.config?.hasApiKey));
+      }
+      if (filtersData.success) {
+        const settings = filtersData.settings || {};
+        setIncludeSenders(settings.newsletter_include_senders || '');
+        setExcludeSenders(settings.newsletter_exclude_senders || '');
+        setIncludeKeywords(settings.newsletter_include_keywords || '');
+        setExcludeKeywords(settings.newsletter_exclude_keywords || '');
+        setGmailQuery(settings.gmail_query || '');
+        setSyncPeriodDays(settings.sync_period_days || '30');
+        setSyncMaxMessages(settings.sync_max_messages || '100');
+      }
     } catch (err) {
       console.error('Error fetching settings:', err);
     } finally {
@@ -184,6 +226,127 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
     } catch (err) {
       console.error('Failed to delete source:', err);
+    }
+  };
+
+  const handleCleanupFeed = async () => {
+    if (!confirm('Remove synced emails that no longer look like newsletters? Archived mail is kept.')) return;
+    setIsCleaning(true);
+    setFeedbackMsg(null);
+    try {
+      const res = await fetch('/api/newsletters/clean', { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        setFeedbackMsg({
+          text: `Removed ${data.removed} non-newsletter email${data.removed === 1 ? '' : 's'}; kept ${data.kept}. Close settings to see the feed.`
+        });
+      } else {
+        setFeedbackMsg({ text: data.error || 'Failed to clean the feed', isError: true });
+      }
+    } catch {
+      setFeedbackMsg({ text: 'Failed to clean the feed', isError: true });
+    } finally {
+      setIsCleaning(false);
+    }
+  };
+
+  const handleSaveAI = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingAI(true);
+    setFeedbackMsg(null);
+    try {
+      const res = await fetch('/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: aiProvider,
+          baseUrl: aiBaseUrl,
+          model: aiModel,
+          webModel: aiWebModel,
+          ...(aiApiKey.trim() ? { apiKey: aiApiKey } : {})
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (aiApiKey.trim()) setAiHasKey(true);
+        setAiApiKey('');
+        setFeedbackMsg({ text: 'AI classifier saved.' });
+      } else {
+        setFeedbackMsg({ text: data.error || 'Failed to save AI settings', isError: true });
+      }
+    } catch {
+      setFeedbackMsg({ text: 'Failed to save AI settings', isError: true });
+    } finally {
+      setIsSavingAI(false);
+    }
+  };
+
+  const handleClearAIKey = async () => {
+    setIsSavingAI(true);
+    try {
+      const res = await fetch('/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clearKey: true })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setAiHasKey(false);
+        setFeedbackMsg({ text: 'Saved API key removed.' });
+      }
+    } finally {
+      setIsSavingAI(false);
+    }
+  };
+
+  const handleRecategorize = async () => {
+    setIsCategorizing(true);
+    setFeedbackMsg(null);
+    try {
+      const res = await fetch('/api/newsletters/categorize', { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        setFeedbackMsg({
+          text: `Re-categorized ${data.categorized} newsletters. Close settings to see the feed.`
+        });
+      } else {
+        setFeedbackMsg({ text: data.error || 'Failed to re-categorize', isError: true });
+      }
+    } catch {
+      setFeedbackMsg({ text: 'Failed to re-categorize', isError: true });
+    } finally {
+      setIsCategorizing(false);
+    }
+  };
+
+  const handleSaveFilters = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingFilters(true);
+    setFeedbackMsg(null);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          newsletter_include_senders: includeSenders,
+          newsletter_exclude_senders: excludeSenders,
+          newsletter_include_keywords: includeKeywords,
+          newsletter_exclude_keywords: excludeKeywords,
+          gmail_query: gmailQuery,
+          sync_period_days: syncPeriodDays,
+          sync_max_messages: syncMaxMessages
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setFeedbackMsg({ text: 'Filters saved. Close settings to see the re-filtered feed.' });
+      } else {
+        setFeedbackMsg({ text: data.error || 'Failed to save filters', isError: true });
+      }
+    } catch {
+      setFeedbackMsg({ text: 'Failed to save filters', isError: true });
+    } finally {
+      setIsSavingFilters(false);
     }
   };
 
@@ -315,6 +478,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }`}
             >
               OAuth App Keys
+            </button>
+            <button
+              onClick={() => setActiveTab('filters')}
+              className={`pb-1 font-semibold transition-colors border-b-2 flex items-center gap-1 ${
+                activeTab === 'filters'
+                  ? 'border-amber-500 text-amber-600 dark:text-amber-400'
+                  : 'border-transparent text-stone-500 hover:text-stone-800 dark:hover:text-stone-200'
+              }`}
+            >
+              <Filter className="w-3 h-3" />
+              Filters
+            </button>
+            <button
+              onClick={() => setActiveTab('ai')}
+              className={`pb-1 font-semibold transition-colors border-b-2 flex items-center gap-1 ${
+                activeTab === 'ai'
+                  ? 'border-amber-500 text-amber-600 dark:text-amber-400'
+                  : 'border-transparent text-stone-500 hover:text-stone-800 dark:hover:text-stone-200'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+              AI
             </button>
           </div>
 
@@ -527,6 +712,265 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
             </div>
+          )}
+
+          {/* TAB 4: Newsletter Filters */}
+          {activeTab === 'filters' && (
+            <form onSubmit={handleSaveFilters} className="space-y-3 text-xs">
+              <div className="p-3 rounded-lg bg-stone-50 dark:bg-stone-800/40 border border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-400 leading-relaxed">
+                Rules are case-insensitive substrings matched against the sender address or subject.
+                Separate entries with commas or new lines. Exclusions always win, and a non-empty
+                include list acts as an allowlist. Existing mail is hidden immediately; new mail is
+                filtered before it is stored.
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-stone-600 dark:text-stone-400 mb-1">Never pull from these senders</label>
+                  <textarea
+                    rows={3}
+                    placeholder={'seek.co.nz, briscoes, booking.com, mcdonalds'}
+                    value={excludeSenders}
+                    onChange={(e) => setExcludeSenders(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-stone-600 dark:text-stone-400 mb-1">Only pull from these senders</label>
+                  <textarea
+                    rows={3}
+                    placeholder={'substack.com, pragmaticengineer.com, thedrive.com'}
+                    value={includeSenders}
+                    onChange={(e) => setIncludeSenders(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-stone-600 dark:text-stone-400 mb-1">Drop if subject contains</label>
+                  <textarea
+                    rows={2}
+                    placeholder={'sale, % off, last chance, job alert'}
+                    value={excludeKeywords}
+                    onChange={(e) => setExcludeKeywords(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-stone-600 dark:text-stone-400 mb-1">Keep only if subject contains</label>
+                  <textarea
+                    rows={2}
+                    placeholder={'issue, weekly, digest'}
+                    value={includeKeywords}
+                    onChange={(e) => setIncludeKeywords(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-stone-600 dark:text-stone-400 mb-1">How far back to search</label>
+                  <select
+                    value={syncPeriodDays}
+                    onChange={(e) => setSyncPeriodDays(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 text-[11px]"
+                  >
+                    <option value="7">1 week</option>
+                    <option value="30">1 month</option>
+                    <option value="90">3 months</option>
+                    <option value="180">6 months</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-stone-600 dark:text-stone-400 mb-1">Max emails per sync</label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={500}
+                    step={10}
+                    value={syncMaxMessages}
+                    onChange={(e) => setSyncMaxMessages(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                  />
+                </div>
+              </div>
+              <p className="text-[10px] text-stone-400 -mt-1">
+                The period applies to Gmail, Outlook and IMAP. Gmail is paged through the inbox up to
+                the max, newest first; syncing many months of mail can take a while.
+              </p>
+
+              <div>
+                <label className="block text-stone-600 dark:text-stone-400 mb-1">Gmail search query (Gmail sources only)</label>
+                <input
+                  type="text"
+                  placeholder={'-in:chats category:primary'}
+                  value={gmailQuery}
+                  onChange={(e) => setGmailQuery(e.target.value)}
+                  className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                />
+                <p className="text-[10px] text-stone-400 mt-1">
+                  Leave blank to search only Gmail&apos;s <strong>Primary</strong> tab for the selected period.
+                  Add <code className="px-1 rounded bg-stone-200 dark:bg-stone-700">category:promotions</code> or{' '}
+                  <code className="px-1 rounded bg-stone-200 dark:bg-stone-700">category:updates</code> to include those tabs.
+                  A <code className="px-1 rounded bg-stone-200 dark:bg-stone-700">newer_than:</code> or{' '}
+                  <code className="px-1 rounded bg-stone-200 dark:bg-stone-700">after:</code> in your query overrides the period.
+                  To sync a label instead, use <code className="px-1 rounded bg-stone-200 dark:bg-stone-700">label:Newsletters</code>.
+                </p>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSavingFilters}
+                className="w-full py-2 rounded-lg bg-amber-600 text-white font-semibold disabled:opacity-50"
+              >
+                {isSavingFilters ? 'Saving...' : 'Save Filters'}
+              </button>
+
+              <div className="pt-2 border-t border-stone-200/70 dark:border-stone-800">
+                <button
+                  type="button"
+                  onClick={handleCleanupFeed}
+                  disabled={isCleaning}
+                  className="w-full py-2 rounded-lg border border-stone-300 dark:border-stone-700 text-stone-700 dark:text-stone-300 font-medium hover:bg-stone-100 dark:hover:bg-stone-800 disabled:opacity-50"
+                >
+                  {isCleaning ? 'Cleaning...' : 'Clean up already-synced feed'}
+                </button>
+                <p className="text-[10px] text-stone-400 mt-1">
+                  Re-runs newsletter identification over mail already pulled in and removes promotions,
+                  job alerts and receipts. Cloud-archived articles are never touched.
+                </p>
+              </div>
+            </form>
+          )}
+
+          {/* TAB 5: AI Stream Classifier */}
+          {activeTab === 'ai' && (
+            <form onSubmit={handleSaveAI} className="space-y-3 text-xs">
+              <div className="p-3 rounded-lg bg-stone-50 dark:bg-stone-800/40 border border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-400 leading-relaxed">
+                Each pulled newsletter is routed into one of five streams:
+                <strong> Technology</strong>, <strong>Social</strong>, <strong>Finance</strong>,{' '}
+                <strong>Culture &amp; Arts</strong>, and <strong>Environment</strong>.
+                Pick the default route below. <strong>Local</strong> uses Ollama on this PC;
+                <strong> Web</strong> uses Gemini with your API key. Without either, keyword
+                scoring is used.
+              </div>
+
+              {/* Default route toggle */}
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-stone-100 dark:bg-stone-800 border border-stone-200 dark:border-stone-700">
+                <button
+                  type="button"
+                  onClick={() => setAiProvider('ollama')}
+                  className={`py-1.5 rounded-md font-semibold transition-colors ${
+                    aiProvider === 'ollama'
+                      ? 'bg-white dark:bg-stone-700 text-stone-900 dark:text-stone-100 shadow-sm'
+                      : 'text-stone-500 hover:text-stone-800 dark:hover:text-stone-200'
+                  }`}
+                >
+                  Local · Ollama
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAiProvider('gemini')}
+                  className={`py-1.5 rounded-md font-semibold transition-colors ${
+                    aiProvider === 'gemini'
+                      ? 'bg-white dark:bg-stone-700 text-stone-900 dark:text-stone-100 shadow-sm'
+                      : 'text-stone-500 hover:text-stone-800 dark:hover:text-stone-200'
+                  }`}
+                >
+                  Web · Gemini
+                </button>
+              </div>
+
+              {aiProvider === 'ollama' ? (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-stone-600 dark:text-stone-400 mb-1">Ollama base URL</label>
+                    <input
+                      type="text"
+                      placeholder={'http://localhost:11434'}
+                      value={aiBaseUrl}
+                      onChange={(e) => setAiBaseUrl(e.target.value)}
+                      className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                    />
+                    <p className="text-[10px] text-stone-400 mt-1">
+                      Native Ollama endpoint. No API key needed; the model stays on this machine.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-stone-600 dark:text-stone-400 mb-1">Ollama model</label>
+                    <input
+                      type="text"
+                      placeholder={'llama3.2:latest'}
+                      value={aiModel}
+                      onChange={(e) => setAiModel(e.target.value)}
+                      className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-stone-600 dark:text-stone-400 mb-1">
+                      Gemini API key {aiHasKey && <span className="text-emerald-500">(saved)</span>}
+                    </label>
+                    <input
+                      type="password"
+                      placeholder={aiHasKey ? '••••••••' : 'Paste your Gemini API key'}
+                      value={aiApiKey}
+                      onChange={(e) => setAiApiKey(e.target.value)}
+                      className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                    />
+                    <p className="text-[10px] text-stone-400 mt-1">
+                      Free-tier Google AI Studio keys work. Stored locally in SQLite.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-stone-600 dark:text-stone-400 mb-1">Gemini model</label>
+                    <input
+                      type="text"
+                      placeholder={'gemini-flash-lite-latest'}
+                      value={aiWebModel}
+                      onChange={(e) => setAiWebModel(e.target.value)}
+                      className="w-full p-2 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={isSavingAI}
+                  className="flex-1 py-2 rounded-lg bg-amber-600 text-white font-semibold disabled:opacity-50"
+                >
+                  {isSavingAI ? 'Saving...' : 'Save AI classifier'}
+                </button>
+                {aiProvider === 'gemini' && aiHasKey && (
+                  <button
+                    type="button"
+                    onClick={handleClearAIKey}
+                    disabled={isSavingAI}
+                    className="px-3 py-2 rounded-lg border border-stone-300 dark:border-stone-700 text-stone-600 dark:text-stone-400 disabled:opacity-50"
+                  >
+                    Remove key
+                  </button>
+                )}
+              </div>
+
+              <div className="pt-2 border-t border-stone-200/70 dark:border-stone-800">
+                <button
+                  type="button"
+                  onClick={handleRecategorize}
+                  disabled={isCategorizing}
+                  className="w-full py-2 rounded-lg border border-stone-300 dark:border-stone-700 text-stone-700 dark:text-stone-300 font-medium hover:bg-stone-100 dark:hover:bg-stone-800 disabled:opacity-50"
+                >
+                  {isCategorizing ? 'Categorizing...' : 'Re-categorize existing feed'}
+                </button>
+                <p className="text-[10px] text-stone-400 mt-1">
+                  Applies the default route to every stored newsletter, in batches of eight.
+                </p>
+              </div>
+            </form>
           )}
         </div>
 

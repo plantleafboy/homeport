@@ -7,7 +7,8 @@ import { SyncResult } from '@/types';
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json().catch(() => ({}));
-    const { sourceId } = body;
+    const { sourceId, provider } = body;
+    const aiProvider = provider === 'ollama' || provider === 'gemini' ? provider : undefined;
 
     let sources = getInboxSources();
 
@@ -33,27 +34,46 @@ export async function POST(request: NextRequest) {
       const fullSource = getInboxSourceForSync(s.id);
       if (!fullSource) continue;
 
+      // Demo sources carry synthetic tokens and have no real mailbox behind
+      // them, so never send them to a provider API.
+      if (fullSource.auth_type === 'oauth' && (fullSource.access_token || '').startsWith('demo_')) {
+        results.push({ sourceId: fullSource.id, sourceName: fullSource.name, newCount: 0 });
+        continue;
+      }
+
       let res: SyncResult;
       if (fullSource.auth_type === 'oauth') {
         if (fullSource.provider === 'gmail') {
-          res = await syncGmailOAuthSource(fullSource);
+          res = await syncGmailOAuthSource(fullSource, aiProvider);
         } else if (fullSource.provider === 'outlook') {
-          res = await syncOutlookOAuthSource(fullSource);
+          res = await syncOutlookOAuthSource(fullSource, aiProvider);
         } else {
-          res = await syncInboxSource(fullSource.id);
+          res = await syncInboxSource(fullSource.id, aiProvider);
         }
       } else {
-        res = await syncInboxSource(fullSource.id);
+        res = await syncInboxSource(fullSource.id, aiProvider);
       }
 
       results.push(res);
       totalNew += res.newCount;
     }
 
+    const failures = results.filter(r => r.error);
+
     return NextResponse.json({
-      success: true,
+      success: failures.length === 0,
       totalNew,
-      results
+      results,
+      ...(failures.length > 0
+        ? {
+            error: failures.length === results.length
+              ? `Sync failed: ${failures[0].error}`
+              : `${failures.length} of ${results.length} sources failed: ${failures[0].error}`
+          }
+        : {}),
+      ...(failures.length === 0 && totalNew === 0
+        ? { message: 'Inbox is up to date — no new newsletters found.' }
+        : {})
     });
   } catch (error) {
     console.error('Error during inbox sync:', error);

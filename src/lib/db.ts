@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import fs from 'node:fs';
 import { Category, CategoryTheme, InboxSource, Newsletter } from '@/types';
+import { buildNewsletterFilterSql, parseFilterList, NewsletterFilter } from './newsletter-filter';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -84,9 +85,16 @@ function initializeSchema(db: DatabaseSync) {
       is_archived INTEGER DEFAULT 0,
       archived_at TEXT,
       expires_at TEXT,
+      tags TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL
     );
   `);
+
+  // Existing databases predate the tags column.
+  const newsletterColumns = db.prepare('PRAGMA table_info(newsletters)').all() as Array<{ name: string }>;
+  if (!newsletterColumns.some(column => column.name === 'tags')) {
+    db.exec("ALTER TABLE newsletters ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
+  }
 
   // Settings
   db.exec(`
@@ -122,6 +130,7 @@ function initializeSchema(db: DatabaseSync) {
 
   // Seed default data if empty
   seedInitialData(db);
+  migrateCategories(db);
 }
 
 function seedInitialData(db: DatabaseSync) {
@@ -526,6 +535,18 @@ function seedInitialData(db: DatabaseSync) {
 }
 
 // Queries
+function parseTags(raw: unknown): string[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const value = JSON.parse(raw);
+    return Array.isArray(value)
+      ? value.filter((tag): tag is string => typeof tag === 'string').slice(0, 6)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 export function getNewsletters(options: {
   categoryId?: string;
   isArchived?: boolean;
@@ -566,9 +587,17 @@ export function getNewsletters(options: {
   }
 
   if (options.search) {
-    conditions.push('(n.subject LIKE ? OR n.sender_name LIKE ? OR n.snippet LIKE ?)');
+    conditions.push('(n.subject LIKE ? OR n.sender_name LIKE ? OR n.snippet LIKE ? OR n.tags LIKE ?)');
     const searchTerm = `%${options.search}%`;
-    params.push(searchTerm, searchTerm, searchTerm);
+    params.push(searchTerm, searchTerm, searchTerm, searchTerm);
+  }
+
+  // Read-time newsletter filters: hide senders/keywords the user has excluded
+  // (sample rows have no source and are always kept).
+  const filterSql = buildNewsletterFilterSql(getNewsletterFilter());
+  if (filterSql) {
+    conditions.push(filterSql.clause);
+    params.push(...filterSql.params);
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -590,8 +619,80 @@ export function getNewsletters(options: {
   const rows = stmt.all(...params) as Array<Record<string, unknown>>;
   return rows.map(r => ({
     ...r,
-    is_archived: Boolean(r.is_archived)
+    is_archived: Boolean(r.is_archived),
+    tags: parseTags(r.tags)
   })) as unknown as Newsletter[];
+}
+
+/**
+ * Rows eligible for a re-classification pass: synced from a real (non-demo)
+ * source and not manually preserved in the cloud archive.
+ */
+export function getSyncedNewslettersForCleanup(): Array<{
+  id: string;
+  sender_email: string;
+  subject: string;
+  snippet: string;
+  clean_html: string;
+}> {
+  const db = getDatabase();
+  const stmt = db.prepare(`
+    SELECT n.id, n.sender_email, n.subject, n.snippet, n.clean_html
+    FROM newsletters n
+    JOIN inbox_sources s ON n.inbox_source_id = s.id
+    WHERE n.is_archived = 0
+      AND NOT (s.auth_type = 'oauth' AND COALESCE(s.access_token, '') LIKE 'demo_%')
+  `);
+  return stmt.all() as Array<{
+    id: string;
+    sender_email: string;
+    subject: string;
+    snippet: string;
+    clean_html: string;
+  }>;
+}
+
+export function getNewslettersForCategorization(): Array<{
+  id: string;
+  subject: string;
+  snippet: string;
+  sender_name: string;
+  sender_email: string;
+}> {
+  const db = getDatabase();
+  return db.prepare(`
+    SELECT id, subject, snippet, sender_name, sender_email
+    FROM newsletters
+  `).all() as unknown as Array<{
+    id: string;
+    subject: string;
+    snippet: string;
+    sender_name: string;
+    sender_email: string;
+  }>;
+}
+
+export function updateNewsletterCategory(id: string, categoryId: string): void {
+  const db = getDatabase();
+  db.prepare('UPDATE newsletters SET category_id = ? WHERE id = ?').run(categoryId, id);
+}
+
+export function updateNewsletterLabel(id: string, categoryId: string, tags: string[]): void {
+  const db = getDatabase();
+  db.prepare('UPDATE newsletters SET category_id = ?, tags = ? WHERE id = ?')
+    .run(categoryId, JSON.stringify(tags), id);
+}
+
+export function deleteNewsletters(ids: string[]): number {
+  if (ids.length === 0) return 0;
+  const db = getDatabase();
+  const stmt = db.prepare('DELETE FROM newsletters WHERE id = ?');
+  let removed = 0;
+  for (const id of ids) {
+    const result = stmt.run(id);
+    removed += Number(result.changes);
+  }
+  return removed;
 }
 
 export function getNewsletterById(id: string): Newsletter | null {
@@ -606,7 +707,8 @@ export function getNewsletterById(id: string): Newsletter | null {
   if (!row) return null;
   return {
     ...row,
-    is_archived: Boolean(row.is_archived)
+    is_archived: Boolean(row.is_archived),
+    tags: parseTags(row.tags)
   } as unknown as Newsletter;
 }
 
@@ -759,6 +861,31 @@ export function setSetting(key: string, value: string): void {
   stmt.run(key, value);
 }
 
+/** Sender/subject rules used both when syncing and when reading the feed. */
+export function getNewsletterFilter(): NewsletterFilter {
+  return {
+    includeSenders: parseFilterList(getSetting('newsletter_include_senders')),
+    excludeSenders: parseFilterList(getSetting('newsletter_exclude_senders')),
+    includeKeywords: parseFilterList(getSetting('newsletter_include_keywords')),
+    excludeKeywords: parseFilterList(getSetting('newsletter_exclude_keywords'))
+  };
+}
+
+const ALLOWED_SYNC_PERIODS = [7, 30, 90, 180];
+
+/** How far back each sync looks, in days (7d / 1m / 3m / 6m). */
+export function getSyncPeriodDays(): number {
+  const parsed = Number(getSetting('sync_period_days'));
+  return ALLOWED_SYNC_PERIODS.includes(parsed) ? parsed : 30;
+}
+
+/** Safety cap on messages inspected per source per sync. */
+export function getSyncMaxMessages(): number {
+  const parsed = Number(getSetting('sync_max_messages'));
+  if (!Number.isFinite(parsed) || parsed < 10) return 100;
+  return Math.min(Math.floor(parsed), 500);
+}
+
 export function saveOAuthSource(data: {
   id?: string;
   name: string;
@@ -884,18 +1011,27 @@ export function updateInboxSyncStatus(id: string, status: 'idle' | 'syncing' | '
   }
 }
 
-export function insertNewsletter(nl: Omit<Newsletter, 'created_at'>): string {
+export function hasNewsletter(id: string): boolean {
+  const db = getDatabase();
+  return Boolean(db.prepare('SELECT 1 AS present FROM newsletters WHERE id = ?').get(id));
+}
+
+export function insertNewsletter(nl: Omit<Newsletter, 'created_at'>): { id: string; isNew: boolean } {
   const db = getDatabase();
   const now = new Date().toISOString();
+  // Upserts refresh existing rows, so check first: only genuinely new rows should
+  // be reported as "new" to the sync result.
+  const existing = db.prepare('SELECT 1 AS present FROM newsletters WHERE id = ?').get(nl.id);
   const stmt = db.prepare(`
     INSERT INTO newsletters (
       id, inbox_source_id, category_id, sender_name, sender_email,
       subject, snippet, received_at, raw_html, clean_html,
-      reading_time_mins, is_archived, archived_at, expires_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      reading_time_mins, is_archived, archived_at, expires_at, tags, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       category_id = excluded.category_id,
-      clean_html = excluded.clean_html
+      clean_html = excluded.clean_html,
+      tags = CASE WHEN excluded.tags = '[]' THEN newsletters.tags ELSE excluded.tags END
   `);
 
   stmt.run(
@@ -913,8 +1049,86 @@ export function insertNewsletter(nl: Omit<Newsletter, 'created_at'>): string {
     nl.is_archived ? 1 : 0,
     nl.archived_at,
     nl.expires_at,
+    JSON.stringify(nl.tags || []),
     now
   );
 
-  return nl.id;
+  return { id: nl.id, isNew: !existing };
+}
+
+/**
+ * Normalises the stream list on every startup:
+ * Technology, Social, Finance, Culture & Arts, Environment.
+ * Retired streams are folded into their nearest survivor.
+ */
+function migrateCategories(db: DatabaseSync) {
+  const upsert = db.prepare(`
+    INSERT INTO categories (id, name, description, color, sort_order)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      description = excluded.description,
+      color = excluded.color,
+      sort_order = excluded.sort_order
+  `);
+
+  const streams: Array<[string, string, string, string, number]> = [
+    ['cat_tech', 'Technology', 'Software, hardware, AI, engineering, and startups', '#3B82F6', 1],
+    ['cat_social', 'Social', 'Society, politics, community, education, media, and civic life', '#F97316', 2],
+    ['cat_finance', 'Finance', 'Markets, macroeconomics, investing, and business', '#10B981', 3],
+    ['cat_culture', 'Culture & Arts', 'Arts, books, music, film, design, food, and lifestyle', '#8B5CF6', 4],
+    ['cat_environment', 'Environment', 'Climate, energy, nature, conservation, and sustainability', '#059669', 5]
+  ];
+
+  for (const stream of streams) {
+    upsert.run(...stream);
+  }
+
+  // Fold retired streams into their nearest survivor.
+  db.prepare("UPDATE newsletters SET category_id = 'cat_tech' WHERE category_id = 'cat_science'").run();
+  db.prepare("UPDATE newsletters SET category_id = 'cat_culture' WHERE category_id = 'cat_design'").run();
+  db.prepare("DELETE FROM category_themes WHERE category_id IN ('cat_science', 'cat_design')").run();
+  db.prepare("DELETE FROM categories WHERE id IN ('cat_science', 'cat_design')").run();
+
+  // Give the new Social stream a default theme.
+  const hasSocialTheme = db.prepare("SELECT 1 AS present FROM category_themes WHERE category_id = 'cat_social'").get();
+  if (!hasSocialTheme) {
+    const palette = {
+      surface: '#FBF7F3',
+      card: '#FFFFFF',
+      textPrimary: '#241C17',
+      textSecondary: '#6D5D53',
+      accent: '#C2410C',
+      border: '#EADFD7',
+      badgeBg: '#FFEDE5',
+      badgeText: '#9A3412'
+    };
+    const typography = {
+      fontFamilyHeading: 'Georgia, Cambria, serif',
+      fontFamilyBody: 'system-ui, -apple-system, sans-serif',
+      lineHeight: '1.75',
+      fontSizeBase: '16.5px',
+      letterSpacing: '0'
+    };
+    const styling = {
+      cardRadius: '8px',
+      borderWidth: '1px',
+      cardShadow: '0 2px 12px rgba(36, 28, 23, 0.05)',
+      styleTag: 'Civic Editorial'
+    };
+
+    db.prepare(`
+      INSERT INTO category_themes (id, category_id, theme_name, palette, typography, styling, user_prompt, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'theme_social',
+      'cat_social',
+      'Terracotta Civic Press',
+      JSON.stringify(palette),
+      JSON.stringify(typography),
+      JSON.stringify(styling),
+      null,
+      new Date().toISOString()
+    );
+  }
 }

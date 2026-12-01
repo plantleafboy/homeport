@@ -83,6 +83,7 @@ export interface Newsletter {
   archived_at: string | null;
   expires_at: string | null; // null if archived, or 365 days from received_at
   created_at: string;
+  tags?: string[];
 }
 
 export type ViewMode = 'themed' | 'original';

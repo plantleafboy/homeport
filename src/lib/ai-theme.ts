@@ -1,8 +1,119 @@
 import { Category, CategoryTheme, ThemePalette, ThemeStyling, ThemeTypography } from '@/types';
+import { getSetting } from './db';
 
 /**
- * Classifies a newsletter into one of the configured categories.
- * Uses lightweight keyword heuristics with optional LLM augmentation.
+ * Streams are intentionally narrow. Each newsletter is routed to exactly one.
+ */
+const STREAM_GUIDES: Record<string, string> = {
+  cat_tech: 'Technology: software, hardware, AI, engineering, cybersecurity, developer tools, startups, space, science',
+  cat_social: 'Social: society, politics, community, education, media, law, civic life, local events',
+  cat_finance: 'Finance: markets, macroeconomics, investing, business, venture capital, personal finance',
+  cat_culture: 'Culture & Arts: arts, books, music, film, design, food, travel, lifestyle',
+  cat_environment: 'Environment: climate, energy, nature, conservation, sustainability, ecology'
+};
+
+const KEYWORDS: Record<string, string[]> = {
+  cat_tech: ['software', 'code', 'coding', 'developer', 'programming', 'ai', 'llm', 'engineering', 'cloud', 'database', 'api', 'tech', 'python', 'javascript', 'typescript', 'rust', 'linux', 'hardware', 'cybersecurity', 'security', 'startup', 'quantum', 'robotics', 'space', 'astronomy', 'science', 'physics', 'biology', 'vehicle', 'vehicles', 'car', 'cars', 'truck', 'trucks', 'auto', 'automotive', 'ev', 'css', 'html', 'frontend', 'web'],
+  cat_social: ['society', 'social', 'politics', 'political', 'community', 'education', 'school', 'university', 'alumni', 'media', 'journalism', 'government', 'policy', 'law', 'legal', 'labour', 'labor', 'ethics', 'civic', 'activism', 'sport', 'sports', 'local', 'events', 'charity', 'health', 'library', 'council', 'volunteer', 'learning', 'language'],
+  cat_finance: ['market', 'markets', 'stock', 'stocks', 'investing', 'investor', 'venture', 'capital', 'inflation', 'fed', 'economy', 'economic', 'yield', 'portfolio', 'asset', 'revenue', 'bank', 'banking', 'earnings', 'macro', 'finance', 'financial', 'business', 'tax'],
+  cat_culture: ['philosophy', 'book', 'books', 'essay', 'literature', 'history', 'art', 'arts', 'music', 'film', 'cinema', 'poetry', 'design', 'typography', 'architecture', 'craft', 'food', 'travel', 'lifestyle', 'fashion', 'culture', 'theatre', 'theater'],
+  cat_environment: ['climate', 'energy', 'solar', 'carbon', 'geothermal', 'ecology', 'nature', 'conservation', 'biodiversity', 'emissions', 'green', 'sustainability', 'grid', 'renewable', 'environment', 'environmental', 'wildlife']
+};
+
+export type AIProvider = 'ollama' | 'gemini';
+
+export interface AIConfig {
+  provider: AIProvider;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  webModel: string;
+  configured: boolean;
+}
+
+export function getAIConfig(): AIConfig {
+  const provider: AIProvider = getSetting('ai_provider') === 'gemini' ? 'gemini' : 'ollama';
+  const baseUrl = (getSetting('ai_base_url') || '').trim();
+  const model = (getSetting('ai_model') || '').trim();
+  const apiKey = (getSetting('ai_api_key') || '').trim();
+  const webModel = (getSetting('ai_web_model') || 'gemini-flash-lite-latest').trim();
+  const configured = provider === 'gemini'
+    ? Boolean(apiKey)
+    : Boolean(baseUrl && model);
+
+  return { provider, baseUrl, model, apiKey, webModel, configured };
+}
+
+async function classifyWithAI(
+  subject: string,
+  snippet: string,
+  sender: string,
+  categories: Category[]
+): Promise<string | null> {
+  const config = getAIConfig();
+  if (!config.configured) return null;
+
+  const root = config.baseUrl.replace(/\/+$/, '');
+  const endpoint = `${/\/v\d+$/.test(root) ? root : `${root}/v1`}/chat/completions`;
+
+  const streams = categories
+    .map(category => `- ${category.id} (${category.name}): ${STREAM_GUIDES[category.id] || category.description}`)
+    .join('\n');
+
+  const prompt = [
+    'You route newsletter emails into exactly one stream.',
+    `Streams:\n${streams}`,
+    'Pick the single best stream. If the email genuinely spans several, choose the one closest to its main subject. If unsure, use cat_social.',
+    'Respond with JSON only, no prose: {"category_id":"cat_..."}',
+    '',
+    `From: ${sender}`,
+    `Subject: ${subject}`,
+    `Preview: ${snippet.slice(0, 700)}`
+  ].join('\n');
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {})
+      },
+      body: JSON.stringify({
+        model: config.model,
+        temperature: 0,
+        max_tokens: 40,
+        messages: [
+          { role: 'system', content: 'You are a precise newsletter classifier. Reply with JSON only.' },
+          { role: 'user', content: prompt }
+        ]
+      }),
+      signal: AbortSignal.timeout(12_000)
+    });
+
+    if (!response.ok) {
+      throw new Error(`AI endpoint returned ${response.status}`);
+    }
+
+    const data = await response.json();
+    const content = data?.choices?.[0]?.message?.content;
+    const match = typeof content === 'string' ? content.match(/\{[\s\S]*\}/) : null;
+    if (!match) return null;
+
+    const parsed = JSON.parse(match[0]) as { category_id?: string };
+    const id = parsed.category_id;
+    return id && categories.some(category => category.id === id) ? id : null;
+  } catch (error) {
+    console.warn(
+      'AI stream classification failed, using keyword fallback:',
+      error instanceof Error ? error.message : String(error)
+    );
+    return null;
+  }
+}
+
+/**
+ * Classifies a newsletter into one of the configured streams.
+ * Uses an OpenAI-compatible model when configured, otherwise keyword scoring.
  */
 export async function classifyNewsletterCategory(
   subject: string,
@@ -10,25 +121,295 @@ export async function classifyNewsletterCategory(
   sender: string,
   categories: Category[]
 ): Promise<string> {
+  if (categories.length === 0) return 'cat_social';
+
+  const aiCategory = await classifyWithAI(subject, snippet, sender, categories);
+  if (aiCategory) return aiCategory;
+
+  return classifyNewsletterCategoryLocal(subject, snippet, sender, categories);
+}
+
+/**
+ * Instant, offline classification. Used as the provisional label during a
+ * sync and as the fallback when the AI endpoint is unavailable.
+ */
+export function classifyNewsletterCategoryLocal(
+  subject: string,
+  snippet: string,
+  sender: string,
+  categories: Category[]
+): string {
+  if (categories.length === 0) return 'cat_social';
+
   const text = `${subject} ${snippet} ${sender}`.toLowerCase();
+  let bestId = categories.some(category => category.id === 'cat_social') ? 'cat_social' : categories[0].id;
+  let bestScore = 0;
 
-  // Keyword rules for instant, zero-latency classification
-  const techKeywords = ['software', 'code', 'ai', 'llm', 'developer', 'engineering', 'cloud', 'database', 'api', 'tech', 'python', 'javascript', 'rust', 'linux', 'hardware', 'crypto', 'quantum'];
-  const financeKeywords = ['market', 'stock', 'investing', 'venture', 'capital', 'inflation', 'fed', 'economy', 'yield', 'portfolio', 'crypto', 'asset', 'revenue', 'bank', 'earnings', 'macro'];
-  const envKeywords = ['climate', 'energy', 'solar', 'carbon', 'geothermal', 'ecology', 'nature', 'conservation', 'biodiversity', 'emissions', 'green', 'clean tech', 'grid'];
-  const cultureKeywords = ['philosophy', 'book', 'essay', 'literature', 'history', 'art', 'music', 'film', 'poetry', 'society', 'politics', 'humanities'];
-  const scienceKeywords = ['biology', 'physics', 'astronomy', 'space', 'telescope', 'medicine', 'neuroscience', 'genetics', 'chemistry', 'scientific', 'clinical'];
-  const designKeywords = ['typography', 'ui', 'ux', 'architecture', 'graphic design', 'layout', 'craft', 'aesthetic', 'minimalism', 'visual'];
+  for (const category of categories) {
+    const words = KEYWORDS[category.id];
+    if (!words) continue;
+    const score = words.reduce((total, word) => {
+      // Short words need word boundaries ("ai" must not match "daily"), but
+      // longer words may live inside domains ("softwareleadweekly.com").
+      const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const matches = word.length >= 5
+        ? text.includes(word)
+        : new RegExp(`\\b${escaped}\\b`, 'i').test(text);
+      return matches ? total + 1 : total;
+    }, 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestId = category.id;
+    }
+  }
 
-  if (techKeywords.some(k => text.includes(k))) return 'cat_tech';
-  if (financeKeywords.some(k => text.includes(k))) return 'cat_finance';
-  if (envKeywords.some(k => text.includes(k))) return 'cat_environment';
-  if (cultureKeywords.some(k => text.includes(k))) return 'cat_culture';
-  if (scienceKeywords.some(k => text.includes(k))) return 'cat_science';
-  if (designKeywords.some(k => text.includes(k))) return 'cat_design';
+  return bestId;
+}
 
-  // Default fallback
-  return categories[0]?.id || 'cat_tech';
+export interface NewsletterLabelItem {
+  id: string;
+  subject: string;
+  snippet: string;
+  sender: string;
+}
+
+export interface NewsletterLabel {
+  stream: string;
+  tags: string[];
+}
+
+function sanitizeTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const tags: string[] = [];
+
+  for (const value of raw) {
+    if (typeof value !== 'string') continue;
+    const tag = value.trim().replace(/\s+/g, ' ').slice(0, 24);
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(tag);
+    if (tags.length >= 4) break;
+  }
+
+  return tags;
+}
+
+/**
+ * Labels a batch of newsletters in one (or a few) model calls and returns
+ * id → stream. Missing ids are left to the local fallback.
+ */
+export async function classifyNewsletterBatch(
+  items: NewsletterLabelItem[],
+  categories: Category[],
+  providerOverride?: AIProvider
+): Promise<Map<string, NewsletterLabel>> {
+  const config = getAIConfig();
+  const provider = providerOverride || config.provider;
+  const labels = new Map<string, NewsletterLabel>();
+  if (items.length === 0 || categories.length === 0) return labels;
+
+  const configured = provider === 'gemini'
+    ? Boolean(config.apiKey)
+    : Boolean(config.baseUrl && config.model);
+  if (!configured) return labels;
+
+  const CHUNK_SIZE = 8;
+  for (let index = 0; index < items.length; index += CHUNK_SIZE) {
+    const chunk = items.slice(index, index + CHUNK_SIZE);
+    try {
+      const chunkLabels = await labelBatchChunk(chunk, categories, config, provider);
+      for (const [id, label] of chunkLabels) labels.set(id, label);
+    } catch (error) {
+      console.warn(
+        'Batch stream labelling failed:',
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+  }
+
+  return labels;
+}
+
+function buildBatchPrompt(items: NewsletterLabelItem[], categories: Category[]): string {
+  const streams = categories
+    .map(category => `- ${category.id} (${category.name}): ${STREAM_GUIDES[category.id] || category.description}`)
+    .join('\n');
+
+  const payload = items.map(item => ({
+    id: item.id,
+    from: item.sender.slice(0, 80),
+    subject: item.subject.slice(0, 160),
+    preview: item.snippet.slice(0, 400)
+  }));
+
+  return [
+    'You label newsletter emails with exactly one stream id each.',
+    `Streams:\n${streams}`,
+    'Examples:',
+    '- "Issue #184: Scaling SQLite for local-first apps" → cat_tech',
+    '- "Space Weekly Newsletter: new telescope images" → cat_tech',
+    '- "Parkrun weekly news and volunteer updates" → cat_social',
+    '- "Markets wrap: inflation and rate expectations" → cat_finance',
+    '- "Album reviews and gig listings this week" → cat_culture',
+    '- "How grid-scale batteries are changing clean energy" → cat_environment',
+    'Rules: choose the single best stream for each item; do not invent ids; one result per item.',
+    'Space, astronomy and science publications always belong to cat_tech, never cat_culture.',
+    'Cars, vehicles and engineering belong to cat_tech. Arts, books, music, design and lifestyle belong to cat_culture.',
+    'For each item add up to 4 short search tags (1-2 words): specific topics, places, companies, technologies or formats. Examples: Cars, EV, Canterbury, Database, AI. Do not repeat the stream name and do not duplicate tags.',
+    'Return JSON only, in this shape: {"results":[{"id":"<item id>","stream":"cat_...","tags":["Tag","Tag"]}]}',
+    '',
+    `Items:\n${JSON.stringify(payload)}`
+  ].join('\n');
+}
+
+async function labelBatchChunk(
+  items: NewsletterLabelItem[],
+  categories: Category[],
+  config: AIConfig,
+  provider: AIProvider
+): Promise<Map<string, NewsletterLabel>> {
+  const prompt = buildBatchPrompt(items, categories);
+  const validStreams = new Set(categories.map(category => category.id));
+  const validIds = new Set(items.map(item => item.id));
+
+  const content = provider === 'gemini'
+    ? await callGemini(prompt, validStreams, config)
+    : await callOllama(prompt, validStreams, config);
+
+  const labels = new Map<string, NewsletterLabel>();
+  if (typeof content !== 'string') return labels;
+
+  const match = content.match(/\[[\s\S]*\]|\{[\s\S]*\}/);
+  if (!match) return labels;
+
+  const parsed = JSON.parse(match[0]) as
+    | { results?: Array<{ id?: string; stream?: string; tags?: unknown }> }
+    | Array<{ id?: string; stream?: string; tags?: unknown }>;
+  const rows = Array.isArray(parsed) ? parsed : parsed.results || [];
+
+  for (const row of rows) {
+    if (typeof row.id === 'string' && typeof row.stream === 'string'
+      && validIds.has(row.id) && validStreams.has(row.stream)) {
+      labels.set(row.id, {
+        stream: row.stream,
+        tags: sanitizeTags(row.tags)
+      });
+    }
+  }
+
+  return labels;
+}
+
+async function callOllama(
+  prompt: string,
+  validStreams: Set<string>,
+  config: AIConfig
+): Promise<string | undefined> {
+  const base = config.baseUrl.replace(/\/+$/, '');
+  const schema = {
+    type: 'object',
+    properties: {
+      results: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            stream: { type: 'string', enum: Array.from(validStreams) },
+            tags: { type: 'array', items: { type: 'string' }, maxItems: 4 }
+          },
+          required: ['id', 'stream']
+        }
+      }
+    },
+    required: ['results']
+  };
+
+  const response = await fetch(`${base.replace(/\/v1$/, '')}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: config.model,
+      stream: false,
+      format: schema,
+      keep_alive: '10m',
+      options: { temperature: 0, num_ctx: 8192 },
+      messages: [
+        { role: 'system', content: 'You are a precise newsletter classifier. Reply with JSON only.' },
+        { role: 'user', content: prompt }
+      ]
+    }),
+    signal: AbortSignal.timeout(120_000)
+  });
+
+  if (!response.ok) throw new Error(`Ollama returned ${response.status}`);
+  const data = await response.json();
+  return data?.message?.content;
+}
+
+async function callGemini(
+  prompt: string,
+  validStreams: Set<string>,
+  config: AIConfig
+): Promise<string | undefined> {
+  const model = config.webModel || 'gemini-flash-lite-latest';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+  const responseSchema = {
+    type: 'OBJECT',
+    properties: {
+      results: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            id: { type: 'STRING' },
+            stream: { type: 'STRING', enum: Array.from(validStreams) },
+            tags: { type: 'ARRAY', items: { type: 'STRING' } }
+          },
+          required: ['id', 'stream']
+        }
+      }
+    },
+    required: ['results']
+  };
+
+  const init: RequestInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': config.apiKey
+    },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0,
+        responseMimeType: 'application/json',
+        responseSchema
+      }
+    }),
+    signal: AbortSignal.timeout(60_000)
+  };
+
+  let response = await fetch(url, init);
+  // Free-tier quotas occasionally return 429/503; one short retry is enough.
+  if (response.status === 429 || response.status === 503) {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    response = await fetch(url, init);
+  }
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '');
+    throw new Error(`Gemini returned ${response.status}${detail ? `: ${detail.slice(0, 160)}` : ''}`);
+  }
+
+  const data = await response.json();
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return undefined;
+  return parts.map((part: { text?: string }) => part.text || '').join('');
 }
 
 /**

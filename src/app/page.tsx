@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Header } from '@/components/Header';
 import { CategoryNav } from '@/components/CategoryNav';
 import { NewsletterCard } from '@/components/NewsletterCard';
@@ -8,7 +8,7 @@ import { ThemeRerollModal } from '@/components/ThemeRerollModal';
 import { SettingsModal } from '@/components/SettingsModal';
 import { ChineseCloudIcon } from '@/components/ChineseCloudIcon';
 import { HouseOfLettersIcon } from '@/components/HouseOfLettersIcon';
-import { Category, CategoryTheme, InboxSource, Newsletter, ViewMode } from '@/types';
+import { Category, CategoryTheme, InboxSource, Newsletter, SyncResult, ViewMode } from '@/types';
 import { Inbox, Sparkles, RefreshCw, Filter, RotateCcw } from 'lucide-react';
 
 export default function Home() {
@@ -18,8 +18,17 @@ export default function Home() {
   
   // Sources & Filtering
   const [sources, setSources] = useState<InboxSource[]>([]);
-  const [activeSourceIds, setActiveSourceIds] = useState<string[]>(['sample']);
-  const [sourcesLoaded, setSourcesLoaded] = useState<boolean>(false);
+  // Start with no sources selected: the curated Homeport demo stream is opt-in,
+  // and the real inboxes are switched on once they load.
+  const [activeSourceIds, setActiveSourceIds] = useState<string[]>([]);
+  // Whether the initial source list has been hydrated. Later reloads merge in
+  // newly connected sources without clobbering the user's manual toggles.
+  const sourcesLoadedRef = useRef<boolean>(false);
+  // Latest active sources, readable from stale closures (e.g. a sync that was
+  // started before the source list finished loading).
+  const activeSourceIdsRef = useRef<string[]>(activeSourceIds);
+  // Ignore slow responses from an older filter state.
+  const newsletterRequestId = useRef<number>(0);
 
   // Category & Reading Mode
   const [activeCategoryId, setActiveCategoryId] = useState<string>('all');
@@ -30,6 +39,7 @@ export default function Home() {
   // Sync & Notification state
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [refreshProvider, setRefreshProvider] = useState<'ollama' | 'gemini'>('ollama');
 
   // Modals
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
@@ -44,22 +54,33 @@ export default function Home() {
       if (data.success) {
         const loadedSources: InboxSource[] = data.sources;
         setSources(loadedSources);
-        // On first load, activate all sources + sample
+        const loadedIds = loadedSources.map(s => s.id);
+
         setActiveSourceIds(prev => {
-          if (!sourcesLoaded) {
-            return ['sample', ...loadedSources.map(s => s.id)];
+          if (!sourcesLoadedRef.current) {
+            sourcesLoadedRef.current = true;
+            // Real inboxes only; the curated sample stays off until toggled on.
+            return [...loadedIds];
           }
-          return prev;
+
+          // Keep manual toggles, drop sources that were removed, and switch on
+          // any source connected after the first load — otherwise its mail
+          // stays filtered out of the feed.
+          const valid = new Set(['sample', ...loadedIds]);
+          const next = prev.filter(id => valid.has(id));
+          const additions = loadedIds.filter(id => !next.includes(id));
+          return additions.length > 0 ? [...next, ...additions] : next;
         });
-        setSourcesLoaded(true);
       }
     } catch (err) {
       console.error('Failed to load sources:', err);
     }
-  }, [sourcesLoaded]);
+  }, []);
 
   // Fetch newsletters (filtered by category, archival status, search, and active sources)
   const loadNewsletters = useCallback(async () => {
+    if (!sourcesLoadedRef.current) return;
+    const requestId = ++newsletterRequestId.current;
     try {
       const params = new URLSearchParams();
       if (activeCategoryId !== 'all') {
@@ -71,21 +92,23 @@ export default function Home() {
       if (searchQuery.trim()) {
         params.set('search', searchQuery.trim());
       }
-      if (activeSourceIds.length > 0) {
-        params.set('sourceIds', activeSourceIds.join(','));
+      const sourceIds = activeSourceIdsRef.current;
+      if (sourceIds.length > 0) {
+        params.set('sourceIds', sourceIds.join(','));
       } else {
         params.set('sourceIds', 'none'); // No sources active
       }
 
       const res = await fetch(`/api/newsletters?${params.toString()}`);
       const data = await res.json();
+      if (requestId !== newsletterRequestId.current) return;
       if (data.success) {
         setNewsletters(data.newsletters);
       }
     } catch (err) {
       console.error('Failed to load newsletters:', err);
     }
-  }, [activeCategoryId, archivedOnly, searchQuery, activeSourceIds]);
+  }, [activeCategoryId, archivedOnly, searchQuery]);
 
   const loadCategoriesAndThemes = useCallback(async () => {
     try {
@@ -100,22 +123,54 @@ export default function Home() {
     }
   }, []);
 
-  // Background sync handler
-  const triggerInboxSync = async (isLaunch = false) => {
-    setIsSyncing(true);
+  const loadAiConfig = useCallback(async () => {
     try {
-      const res = await fetch('/api/inboxes/sync', { method: 'POST' });
+      const res = await fetch('/api/ai/config');
       const data = await res.json();
-      if (data.success && data.totalNew > 0) {
-        setSyncNotice(`Synced ${data.totalNew} new newsletter${data.totalNew === 1 ? '' : 's'} from your inboxes`);
-        setTimeout(() => setSyncNotice(null), 5000);
-        loadNewsletters();
-      } else if (!isLaunch && data.message) {
-        setSyncNotice(data.message);
-        setTimeout(() => setSyncNotice(null), 4000);
+      if (data.success) {
+        setRefreshProvider(data.config?.provider === 'gemini' ? 'gemini' : 'ollama');
       }
     } catch (err) {
+      console.error('Failed to load AI config:', err);
+    }
+  }, []);
+
+  // Background sync handler
+  const triggerInboxSync = async (isLaunch = false, providerOverride?: 'ollama' | 'gemini') => {
+    setIsSyncing(true);
+    try {
+      const res = await fetch('/api/inboxes/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(providerOverride ? { provider: providerOverride } : {})
+      });
+      const data = await res.json();
+      const failures: SyncResult[] = Array.isArray(data.results)
+        ? data.results.filter((r: SyncResult) => r.error)
+        : [];
+
+      if (data.totalNew > 0) {
+        setSyncNotice(`Synced ${data.totalNew} new newsletter${data.totalNew === 1 ? '' : 's'} from your inboxes`);
+        setTimeout(() => setSyncNotice(null), 5000);
+      } else if (failures.length > 0) {
+        const detail = failures[0].error || 'Unknown error';
+        const shortDetail = detail.length > 220 ? `${detail.slice(0, 217)}…` : detail;
+        setSyncNotice(`Sync issue — ${failures[0].sourceName}: ${shortDetail}`);
+        setTimeout(() => setSyncNotice(null), 10000);
+      } else if (!isLaunch) {
+        setSyncNotice(data.message || (data.success ? 'Inbox is up to date' : data.error || 'Sync failed'));
+        setTimeout(() => setSyncNotice(null), 4000);
+      }
+
+      // Always refresh the feed after an attempt: existing rows may have been
+      // updated even when the provider reported nothing new.
+      loadNewsletters();
+    } catch (err) {
       console.error('Sync error:', err);
+      if (!isLaunch) {
+        setSyncNotice('Could not reach the sync service. Check the server logs.');
+        setTimeout(() => setSyncNotice(null), 6000);
+      }
     } finally {
       setIsSyncing(false);
     }
@@ -126,6 +181,7 @@ export default function Home() {
     loadCategoriesAndThemes();
     loadSources();
     loadNewsletters();
+    loadAiConfig();
     triggerInboxSync(true);
 
     // Check for OAuth callback notification in URL
@@ -149,10 +205,22 @@ export default function Home() {
     }
   }, []);
 
-  // Reload newsletters when filters change
+  // Reload newsletters when the active sources or filters change
   useEffect(() => {
+    activeSourceIdsRef.current = activeSourceIds;
     loadNewsletters();
-  }, [loadNewsletters]);
+  }, [activeSourceIds, loadNewsletters]);
+
+  // Refresh with a chosen labelling route (hold-to-choose on the Refresh button)
+  const handleRefreshWithProvider = (provider: 'ollama' | 'gemini') => {
+    setRefreshProvider(provider);
+    fetch('/api/ai/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider })
+    }).catch(err => console.error('Failed to save default AI route:', err));
+    triggerInboxSync(false, provider);
+  };
 
   // Source toggle handlers
   const handleToggleSource = (id: string) => {
@@ -248,10 +316,10 @@ export default function Home() {
         viewMode={viewMode}
         onToggleViewMode={setViewMode}
         onRefreshInbox={() => triggerInboxSync(false)}
+        onRefreshWithProvider={handleRefreshWithProvider}
+        refreshProvider={refreshProvider}
         isRefreshing={isSyncing}
         onOpenSettings={() => setIsSettingsOpen(true)}
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
         archivedOnly={archivedOnly}
         onToggleArchivedOnly={() => setArchivedOnly(!archivedOnly)}
         archivedCount={archivedCount}
@@ -275,6 +343,8 @@ export default function Home() {
           onOpenThemeModal={() => setIsThemeModalOpen(true)}
           onQuickReroll={() => activeCategory && handleRerollTheme(activeCategory.id, activeCategory.name)}
           isRerolling={isRerolling}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
         />
 
         {/* Sync Toast Notification */}
@@ -394,6 +464,8 @@ export default function Home() {
         onClose={() => {
           setIsSettingsOpen(false);
           loadSources();
+          loadNewsletters();
+          loadAiConfig();
         }}
         onRefreshInbox={() => triggerInboxSync(false)}
       />

@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronUp, Clock, Calendar, ExternalLink, Sparkles, Mail } from 'lucide-react';
 import { CategoryTheme, Newsletter, ViewMode } from '@/types';
+import { ensureContrast } from '@/lib/color-contrast';
 import { ChineseCloudButton } from './ChineseCloudIcon';
 
 interface NewsletterCardProps {
@@ -25,6 +26,14 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
 
   // Active view mode: either card-specific override or global default
   const activeMode = cardViewMode || globalViewMode;
+
+  // Generated palettes can pair light text with a light card (or dark on dark).
+  // Nudge the text colours until they clear WCAG AA against the card surface.
+  const themedColors = (activeMode === 'themed' && theme) ? {
+    heading: ensureContrast(theme.palette.textPrimary, theme.palette.card),
+    body: ensureContrast(theme.palette.textSecondary, theme.palette.card),
+    badge: ensureContrast(theme.palette.badgeText, theme.palette.badgeBg)
+  } : null;
 
   const formatDate = (dateString: string) => {
     try {
@@ -54,7 +63,7 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
   // Dynamic theme inline styling for Themed View
   const themedCardStyle: React.CSSProperties = (activeMode === 'themed' && theme) ? {
     backgroundColor: theme.palette.card,
-    color: theme.palette.textPrimary,
+    color: themedColors?.heading || theme.palette.textPrimary,
     borderColor: theme.palette.border,
     borderRadius: theme.styling.cardRadius || '8px',
     boxShadow: theme.styling.cardShadow || 'none'
@@ -73,7 +82,10 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
           
           {/* Sender & Category */}
           <div className="flex items-center gap-2 flex-wrap text-xs">
-            <span className="font-semibold text-stone-900 dark:text-stone-100">
+            <span
+              className="font-semibold text-stone-900 dark:text-stone-100"
+              style={themedColors ? { color: themedColors.heading } : undefined}
+            >
               {newsletter.sender_name}
             </span>
             <span className="text-stone-400">•</span>
@@ -81,19 +93,42 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
               <span
                 style={theme && activeMode === 'themed' ? {
                   backgroundColor: theme.palette.badgeBg,
-                  color: theme.palette.badgeText
+                  color: themedColors?.badge || theme.palette.badgeText
                 } : {}}
                 className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300"
               >
                 {newsletter.category_name}
               </span>
             )}
+            {newsletter.tags && newsletter.tags.length > 0 && (
+              <span className="flex items-center gap-1 flex-wrap">
+                {newsletter.tags.slice(0, 4).map(tag => (
+                  <span
+                    key={tag}
+                    style={theme && activeMode === 'themed' ? {
+                      backgroundColor: theme.palette.badgeBg,
+                      color: themedColors?.body || theme.palette.textSecondary,
+                      borderColor: theme.palette.border
+                    } : undefined}
+                    className="px-1.5 py-0.5 rounded-full text-[10px] bg-stone-50 dark:bg-stone-800/60 text-stone-500 dark:text-stone-400 border border-stone-200/70 dark:border-stone-700/60"
+                  >
+                    {tag}
+                  </span>
+                ))}
+              </span>
+            )}
             <span className="text-stone-400 hidden sm:inline">•</span>
-            <span className="text-stone-400 flex items-center gap-1 text-[11px] hidden sm:flex">
+            <span
+              className="text-stone-400 flex items-center gap-1 text-[11px] hidden sm:flex"
+              style={themedColors ? { color: themedColors.body } : undefined}
+            >
               <Calendar className="w-3 h-3" />
               {formatDate(newsletter.received_at)}
             </span>
-            <span className="text-stone-400 flex items-center gap-1 text-[11px]">
+            <span
+              className="text-stone-400 flex items-center gap-1 text-[11px]"
+              style={themedColors ? { color: themedColors.body } : undefined}
+            >
               <Clock className="w-3 h-3" />
               {newsletter.reading_time_mins}m read
             </span>
@@ -107,6 +142,7 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
                   ? 'text-amber-600 dark:text-amber-400 font-medium'
                   : 'text-stone-400'
               }`}
+              style={themedColors && !newsletter.is_archived ? { color: themedColors.body } : undefined}
             >
               {getExpiryLabel()}
             </span>
@@ -130,7 +166,8 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
         <h2
           style={theme && activeMode === 'themed' ? {
             fontFamily: theme.typography.fontFamilyHeading,
-            letterSpacing: theme.typography.letterSpacing
+            letterSpacing: theme.typography.letterSpacing,
+            color: themedColors?.heading || theme.palette.textPrimary
           } : {}}
           className="text-lg sm:text-xl font-bold font-serif leading-snug text-stone-900 dark:text-stone-100 mb-2.5 cursor-pointer hover:text-amber-600 dark:hover:text-amber-400 transition-colors"
           onClick={() => setIsExpanded(!isExpanded)}
@@ -139,7 +176,10 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
         </h2>
 
         {/* Snippet preview */}
-        <p className="text-sm text-stone-600 dark:text-stone-300 leading-relaxed line-clamp-3">
+        <p
+          className="text-sm text-stone-600 dark:text-stone-300 leading-relaxed line-clamp-3"
+          style={themedColors ? { color: themedColors.body } : undefined}
+        >
           {newsletter.snippet}
         </p>
       </div>
@@ -188,7 +228,8 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
               style={theme ? {
                 fontFamily: theme.typography.fontFamilyBody,
                 lineHeight: theme.typography.lineHeight,
-                fontSize: theme.typography.fontSizeBase
+                fontSize: theme.typography.fontSizeBase,
+                color: themedColors?.body
               } : {}}
               className="reader-content max-w-none text-stone-800 dark:text-stone-200 prose dark:prose-invert"
               dangerouslySetInnerHTML={{ __html: newsletter.clean_html || newsletter.raw_html }}
@@ -207,7 +248,10 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
       )}
 
       {/* Card Footer Expand/Collapse Toggle */}
-      <div className="px-5 py-3 border-t border-stone-100 dark:border-stone-800/40 bg-stone-50/50 dark:bg-stone-800/20 flex items-center justify-between text-xs text-stone-500">
+      <div
+        className="px-5 py-3 border-t border-stone-100 dark:border-stone-800/40 bg-stone-50/50 dark:bg-stone-800/20 flex items-center justify-between text-xs text-stone-500"
+        style={themedColors ? { color: themedColors.body } : undefined}
+      >
         <button
           onClick={() => setIsExpanded(!isExpanded)}
           className="flex items-center gap-1 hover:text-stone-900 dark:hover:text-stone-100 font-medium transition-colors"

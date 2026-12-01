@@ -1,14 +1,15 @@
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
-import { getInboxSourceForSync, insertNewsletter, updateInboxSyncStatus, getCategories } from './db';
-import { isSubscriptionEmail, sanitizeOriginalHtml, extractCleanArticleHtml, calculateReadingTime } from './email-parser';
-import { classifyNewsletterCategory } from './ai-theme';
+import { getInboxSourceForSync, insertNewsletter, updateInboxSyncStatus, getCategories, getNewsletterFilter, getSyncPeriodDays, updateNewsletterLabel } from './db';
+import { classifyNewsletter, sanitizeOriginalHtml, extractCleanArticleHtml, calculateReadingTime } from './email-parser';
+import { shouldIncludeNewsletter } from './newsletter-filter';
+import { classifyNewsletterBatch, classifyNewsletterCategoryLocal, AIProvider } from './ai-theme';
 import { SyncResult } from '@/types';
 
 /**
  * Syncs a single inbox source via IMAP.
  */
-export async function syncInboxSource(sourceId: string): Promise<SyncResult> {
+export async function syncInboxSource(sourceId: string, provider?: AIProvider): Promise<SyncResult> {
   const source = getInboxSourceForSync(sourceId);
   if (!source) {
     return { sourceId, sourceName: 'Unknown', newCount: 0, error: 'Source not found' };
@@ -34,20 +35,22 @@ export async function syncInboxSource(sourceId: string): Promise<SyncResult> {
   try {
     await client.connect();
 
+    const categories = getCategories();
+    const filter = getNewsletterFilter();
+    const pendingLabels: Array<{ id: string; subject: string; snippet: string; sender: string }> = [];
+
     const lock = await client.getMailboxLock('INBOX');
     try {
       // Determine query: if last_uid > 0, fetch UIDs > last_uid.
-      // Otherwise, fetch recent messages from the past 14 days to keep first launch fast.
+      // Otherwise, fetch messages within the configured sync period.
       const searchCriteria: { uid?: string; since?: Date } = {};
       if (source.last_uid > 0) {
         searchCriteria.uid = `${source.last_uid + 1}:*`;
       } else {
-        const twoWeeksAgo = new Date();
-        twoWeeksAgo.setDate(twoWeeksAgo.getDate() - 14);
-        searchCriteria.since = twoWeeksAgo;
+        const sinceDate = new Date();
+        sinceDate.setDate(sinceDate.getDate() - getSyncPeriodDays());
+        searchCriteria.since = sinceDate;
       }
-
-      const categories = getCategories();
 
       for await (const message of client.fetch(searchCriteria, {
         uid: true,
@@ -69,8 +72,17 @@ export async function syncInboxSource(sourceId: string): Promise<SyncResult> {
           const textContent = parsed.text || '';
           const htmlContent = parsed.html || (parsed.textAsHtml || '');
 
+          // Sender/subject rules run before the expensive parsing/classification.
+          if (!shouldIncludeNewsletter(filter, { from: fromAddress, subject })) continue;
+
           // Check if subscription mail
-          const isSubscription = isSubscriptionEmail(parsed.headers, textContent, fromAddress);
+          const isSubscription = classifyNewsletter({
+            headers: parsed.headers,
+            text: textContent,
+            html: htmlContent,
+            from: fromAddress,
+            subject
+          }).isNewsletter;
 
           if (isSubscription) {
             const rawHtml = sanitizeOriginalHtml(htmlContent);
@@ -81,7 +93,7 @@ export async function syncInboxSource(sourceId: string): Promise<SyncResult> {
               .substring(0, 220);
 
             // Determine category using AI classification
-            const categoryId = await classifyNewsletterCategory(subject, snippet, fromName, categories);
+            const categoryId = classifyNewsletterCategoryLocal(subject, snippet, `${fromName} ${fromAddress}`, categories);
 
             const receivedAt = (parsed.date || new Date()).toISOString();
             const oneYearLater = new Date(new Date(receivedAt).getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
@@ -89,7 +101,7 @@ export async function syncInboxSource(sourceId: string): Promise<SyncResult> {
 
             const newsletterId = `nl_${source.id}_${message.uid}`;
 
-            insertNewsletter({
+            const { isNew } = insertNewsletter({
               id: newsletterId,
               inbox_source_id: source.id,
               category_id: categoryId,
@@ -106,7 +118,8 @@ export async function syncInboxSource(sourceId: string): Promise<SyncResult> {
               expires_at: oneYearLater
             });
 
-            newNewslettersCount++;
+            if (isNew) newNewslettersCount++;
+            pendingLabels.push({ id: newsletterId, subject, snippet, sender: `${fromName} ${fromAddress}` });
           }
         } catch (msgErr) {
           console.warn(`Failed parsing message UID ${message.uid}:`, msgErr);
@@ -117,6 +130,13 @@ export async function syncInboxSource(sourceId: string): Promise<SyncResult> {
     }
 
     await client.logout();
+
+    if (pendingLabels.length > 0) {
+      const aiLabels = await classifyNewsletterBatch(pendingLabels, categories, provider);
+      for (const [id, label] of aiLabels) {
+        updateNewsletterLabel(id, label.stream, label.tags);
+      }
+    }
 
     updateInboxSyncStatus(sourceId, 'idle', null, highestUid);
     return { sourceId, sourceName: source.name, newCount: newNewslettersCount };

@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
-import { RefreshCw, Settings, Search, Sparkles, Mail } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import { RefreshCw, Settings, Sparkles, Mail, Check } from 'lucide-react';
 import { InboxSource, ViewMode } from '@/types';
 import { ChineseCloudIcon } from './ChineseCloudIcon';
 import { HouseOfLettersIcon } from './HouseOfLettersIcon';
@@ -11,10 +11,10 @@ interface HeaderProps {
   viewMode: ViewMode;
   onToggleViewMode: (mode: ViewMode) => void;
   onRefreshInbox: () => void;
+  onRefreshWithProvider: (provider: 'ollama' | 'gemini') => void;
+  refreshProvider: 'ollama' | 'gemini';
   isRefreshing: boolean;
   onOpenSettings: () => void;
-  searchQuery: string;
-  onSearchChange: (q: string) => void;
   archivedOnly: boolean;
   onToggleArchivedOnly: () => void;
   archivedCount: number;
@@ -30,10 +30,10 @@ export const Header: React.FC<HeaderProps> = ({
   viewMode,
   onToggleViewMode,
   onRefreshInbox,
+  onRefreshWithProvider,
+  refreshProvider,
   isRefreshing,
   onOpenSettings,
-  searchQuery,
-  onSearchChange,
   archivedOnly,
   onToggleArchivedOnly,
   archivedCount,
@@ -45,8 +45,39 @@ export const Header: React.FC<HeaderProps> = ({
   sourceCounts
 }) => {
   const [isSourcePopoverOpen, setIsSourcePopoverOpen] = useState(false);
+  const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
+  const holdTimerRef = useRef<number | null>(null);
   const totalAvailableSources = sources.length + 1; // +1 for sample
   const isFilteringSources = activeSourceIds.length < totalAvailableSources;
+
+  useEffect(() => {
+    if (!isModelMenuOpen) return;
+    const close = () => setIsModelMenuOpen(false);
+    window.addEventListener('pointerup', close);
+    return () => window.removeEventListener('pointerup', close);
+  }, [isModelMenuOpen]);
+
+  const cancelHold = () => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  };
+
+  const handleRefreshPointerDown = () => {
+    if (isRefreshing) return;
+    cancelHold();
+    holdTimerRef.current = window.setTimeout(() => setIsModelMenuOpen(true), 220);
+  };
+
+  const handleRefreshPointerUp = () => {
+    cancelHold();
+    if (isModelMenuOpen) {
+      setIsModelMenuOpen(false);
+      return;
+    }
+    onRefreshInbox();
+  };
 
   return (
     <header className="sticky top-0 z-40 backdrop-blur-md bg-[var(--background)]/85 border-b border-stone-200/60 dark:border-stone-800/60 transition-colors">
@@ -65,26 +96,6 @@ export const Header: React.FC<HeaderProps> = ({
           <span className="hidden md:inline-block text-xs text-stone-400 font-normal">
             Minimalist Newsletter Hub
           </span>
-        </div>
-
-        {/* Search Bar */}
-        <div className="flex-1 max-w-md relative hidden sm:block">
-          <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            placeholder="Search newsletters, topics, authors..."
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            className="w-full pl-9 pr-4 py-1.5 text-sm bg-stone-100/70 dark:bg-stone-800/50 border border-stone-200/50 dark:border-stone-700/50 rounded-full focus:outline-none focus:border-stone-400 dark:focus:border-stone-500 transition-all text-stone-800 dark:text-stone-200 placeholder:text-stone-400"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => onSearchChange('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-stone-400 hover:text-stone-600 dark:hover:text-stone-200"
-            >
-              ✕
-            </button>
-          )}
         </div>
 
         {/* Action Controls */}
@@ -179,16 +190,48 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
           </div>
 
-          {/* Refresh Inbox Button */}
-          <button
-            onClick={onRefreshInbox}
-            disabled={isRefreshing}
-            title="Scan connected inboxes for new newsletters"
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border border-stone-200/80 dark:border-stone-700/80 hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200 transition-all disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-amber-500' : ''}`} />
-            <span className="hidden sm:inline">{isRefreshing ? 'Syncing...' : 'Refresh'}</span>
-          </button>
+          {/* Refresh Inbox Button — hold to choose the labelling route */}
+          <div className="relative">
+            <button
+              onPointerDown={handleRefreshPointerDown}
+              onPointerUp={handleRefreshPointerUp}
+              onPointerCancel={() => {
+                cancelHold();
+                setIsModelMenuOpen(false);
+              }}
+              disabled={isRefreshing}
+              title="Click to refresh. Hold to label with Local (Ollama) or Web (Gemini)."
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border border-stone-200/80 dark:border-stone-700/80 hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200 transition-all disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-amber-500' : ''}`} />
+              <span className="hidden sm:inline">{isRefreshing ? 'Syncing...' : 'Refresh'}</span>
+              <span className="hidden md:inline text-[9px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-stone-100 dark:bg-stone-800 text-stone-500 dark:text-stone-400">
+                {refreshProvider === 'gemini' ? 'Web' : 'Local'}
+              </span>
+            </button>
+
+            {isModelMenuOpen && (
+              <div className="absolute right-0 top-full mt-2 z-50 w-48 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 shadow-2xl p-1 text-xs">
+                <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-stone-400">
+                  Label with
+                </div>
+                {(['ollama', 'gemini'] as const).map(provider => (
+                  <button
+                    key={provider}
+                    onPointerUp={(event) => {
+                      event.stopPropagation();
+                      setIsModelMenuOpen(false);
+                      onRefreshWithProvider(provider);
+                    }}
+                    className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-800 text-left text-stone-700 dark:text-stone-200"
+                  >
+                    <span>{provider === 'ollama' ? 'Local · Ollama' : 'Web · Gemini'}</span>
+                    {refreshProvider === provider && <Check className="w-3 h-3 text-amber-500" />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
           {/* Settings Button */}
           <button

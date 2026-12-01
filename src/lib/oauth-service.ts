@@ -1,6 +1,7 @@
-import { getSetting, saveOAuthSource, updateOAuthTokens, getCategories, insertNewsletter } from './db';
-import { isSubscriptionEmail, sanitizeOriginalHtml, extractCleanArticleHtml, calculateReadingTime } from './email-parser';
-import { classifyNewsletterCategory } from './ai-theme';
+import { getSetting, saveOAuthSource, updateOAuthTokens, getCategories, insertNewsletter, updateInboxSyncStatus, getNewsletterFilter, getSyncPeriodDays, getSyncMaxMessages, hasNewsletter, updateNewsletterLabel } from './db';
+import { classifyNewsletter, sanitizeOriginalHtml, extractCleanArticleHtml, calculateReadingTime } from './email-parser';
+import { shouldIncludeNewsletter } from './newsletter-filter';
+import { classifyNewsletterBatch, classifyNewsletterCategoryLocal, AIProvider } from './ai-theme';
 import { InboxSource, SyncResult } from '@/types';
 
 export function getOAuthCredentials(provider: 'gmail' | 'outlook'): { clientId: string; clientSecret: string; isConfigured: boolean } {
@@ -167,11 +168,32 @@ export async function refreshAccessToken(source: InboxSource): Promise<string> {
   }
 }
 
+/** Sends newly stored newsletters to the AI endpoint in batches. */
+async function applyBatchLabels(
+  pending: Array<{ id: string; subject: string; snippet: string; sender: string }>,
+  categories: ReturnType<typeof getCategories>,
+  provider?: AIProvider
+): Promise<void> {
+  if (pending.length === 0) return;
+  try {
+    const labels = await classifyNewsletterBatch(pending, categories, provider);
+    for (const [id, label] of labels) {
+      updateNewsletterLabel(id, label.stream, label.tags);
+    }
+  } catch (error) {
+    console.warn(
+      'Batch stream labelling skipped:',
+      error instanceof Error ? error.message : String(error)
+    );
+  }
+}
+
 /**
  * Syncs messages via Gmail REST API for OAuth-connected accounts.
  */
-export async function syncGmailOAuthSource(source: InboxSource): Promise<SyncResult> {
+export async function syncGmailOAuthSource(source: InboxSource, provider?: AIProvider): Promise<SyncResult> {
   try {
+    updateInboxSyncStatus(source.id, 'syncing');
     let accessToken = source.access_token;
 
     // Check token expiry
@@ -179,20 +201,45 @@ export async function syncGmailOAuthSource(source: InboxSource): Promise<SyncRes
       accessToken = await refreshAccessToken(source);
     }
 
-    // Query messages
-    const listRes = await fetch(
-      'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=20&q=category:primary%20OR%20category:promotions%20OR%20unsubscribe',
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
-    const listData = await listRes.json();
-    if (!listRes.ok) throw new Error(listData.error?.message || 'Failed to list Gmail messages');
+    // Query messages: the period comes from settings, and pagination lifts the
+    // old 20-message ceiling.
+    const periodDays = getSyncPeriodDays();
+    const maxMessages = getSyncMaxMessages();
+    const customQuery = getSetting('gmail_query')?.trim() || '';
+    const baseQuery = customQuery || '-in:chats category:primary';
+    const hasTimeWindow = /\b(newer_than|older_than|after:|before:)\b/i.test(baseQuery);
+    const gmailQuery = hasTimeWindow ? baseQuery : `newer_than:${periodDays}d ${baseQuery}`;
 
-    const messages = listData.messages || [];
+    const messageIds: string[] = [];
+    let pageToken: string | undefined;
+    do {
+      const params = new URLSearchParams({ maxResults: '50', q: gmailQuery });
+      if (pageToken) params.set('pageToken', pageToken);
+
+      const listRes = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages?${params.toString()}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      const listData = await listRes.json();
+      if (!listRes.ok) throw new Error(listData.error?.message || 'Failed to list Gmail messages');
+
+      messageIds.push(...(listData.messages || []).map((message: { id: string }) => message.id));
+      pageToken = listData.nextPageToken;
+    } while (pageToken && messageIds.length < maxMessages);
+
+    const messages = messageIds.slice(0, maxMessages).map(id => ({ id }));
     let newCount = 0;
     const categories = getCategories();
+    const filter = getNewsletterFilter();
+    const pendingLabels: Array<{ id: string; subject: string; snippet: string; sender: string }> = [];
 
     for (const msgRef of messages) {
       try {
+        // Skip messages we already stored: re-syncing a long period should not
+        // re-download every body from the provider.
+        const newsletterId = `nl_gmail_${msgRef.id}`;
+        if (hasNewsletter(newsletterId)) continue;
+
         const msgRes = await fetch(
           `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msgRef.id}?format=full`,
           { headers: { Authorization: `Bearer ${accessToken}` } }
@@ -208,6 +255,8 @@ export async function syncGmailOAuthSource(source: InboxSource): Promise<SyncRes
         const subject = headersMap.get('subject') || 'Untitled Newsletter';
         const fromHeader = headersMap.get('from') || '';
         const dateHeader = headersMap.get('date') || new Date().toISOString();
+
+        if (!shouldIncludeNewsletter(filter, { from: fromHeader, subject })) continue;
 
         // Extract body HTML/text
         let bodyHtml = '';
@@ -227,7 +276,13 @@ export async function syncGmailOAuthSource(source: InboxSource): Promise<SyncRes
         if (msg.payload) parseParts(msg.payload);
 
         // Check if subscription mail
-        const isSubscription = isSubscriptionEmail(headersMap, bodyText || msg.snippet, fromHeader);
+        const isSubscription = classifyNewsletter({
+          headers: headersMap,
+          text: bodyText || msg.snippet,
+          html: bodyHtml,
+          from: fromHeader,
+          subject
+        }).isNewsletter;
         if (isSubscription) {
           const rawHtml = sanitizeOriginalHtml(bodyHtml || bodyText);
           const cleanHtml = extractCleanArticleHtml(bodyHtml, bodyText);
@@ -237,14 +292,12 @@ export async function syncGmailOAuthSource(source: InboxSource): Promise<SyncRes
           const senderName = fromMatch ? fromMatch[1].replace(/["']/g, '').trim() : fromHeader;
           const senderEmail = fromMatch ? fromMatch[2].trim() : fromHeader;
 
-          const categoryId = await classifyNewsletterCategory(subject, snippet, senderName, categories);
+          const categoryId = classifyNewsletterCategoryLocal(subject, snippet, `${senderName} ${senderEmail}`, categories);
           const receivedAt = new Date(dateHeader).toISOString();
           const oneYearLater = new Date(new Date(receivedAt).getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
           const readingTimeMins = calculateReadingTime(bodyText || snippet);
 
-          const newsletterId = `nl_gmail_${msg.id}`;
-
-          insertNewsletter({
+          const { isNew } = insertNewsletter({
             id: newsletterId,
             inbox_source_id: source.id,
             category_id: categoryId,
@@ -261,16 +314,20 @@ export async function syncGmailOAuthSource(source: InboxSource): Promise<SyncRes
             expires_at: oneYearLater
           });
 
-          newCount++;
+          if (isNew) newCount++;
+          pendingLabels.push({ id: newsletterId, subject, snippet, sender: `${senderName} ${senderEmail}` });
         }
       } catch (err) {
         console.warn('Error processing Gmail message:', err);
       }
     }
 
+    await applyBatchLabels(pendingLabels, categories, provider);
+    updateInboxSyncStatus(source.id, 'idle');
     return { sourceId: source.id, sourceName: source.name, newCount };
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);
+    updateInboxSyncStatus(source.id, 'error', errorMsg);
     return { sourceId: source.id, sourceName: source.name, newCount: 0, error: errorMsg };
   }
 }
@@ -278,16 +335,26 @@ export async function syncGmailOAuthSource(source: InboxSource): Promise<SyncRes
 /**
  * Syncs messages via Microsoft Graph API for Outlook OAuth accounts.
  */
-export async function syncOutlookOAuthSource(source: InboxSource): Promise<SyncResult> {
+export async function syncOutlookOAuthSource(source: InboxSource, provider?: AIProvider): Promise<SyncResult> {
   try {
+    updateInboxSyncStatus(source.id, 'syncing');
     let accessToken = source.access_token;
 
     if (!accessToken || (source.token_expires_at && new Date(source.token_expires_at).getTime() < Date.now() + 60000)) {
       accessToken = await refreshAccessToken(source);
     }
 
+    const periodDays = getSyncPeriodDays();
+    const sinceIso = new Date(Date.now() - periodDays * 24 * 60 * 60 * 1000).toISOString();
+    const graphParams = new URLSearchParams({
+      '$top': String(Math.min(getSyncMaxMessages(), 100)),
+      '$filter': `receivedDateTime ge ${sinceIso}`,
+      '$orderby': 'receivedDateTime desc',
+      '$select': 'id,subject,body,from,receivedDateTime,bodyPreview,internetMessageHeaders'
+    });
+
     const res = await fetch(
-      'https://graph.microsoft.com/v1.0/me/messages?$top=20&$orderby=receivedDateTime%20desc&$select=id,subject,body,from,receivedDateTime,bodyPreview',
+      `https://graph.microsoft.com/v1.0/me/messages?${graphParams.toString()}`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
     const data = await res.json();
@@ -296,29 +363,45 @@ export async function syncOutlookOAuthSource(source: InboxSource): Promise<SyncR
     const messages = data.value || [];
     let newCount = 0;
     const categories = getCategories();
+    const filter = getNewsletterFilter();
+    const pendingLabels: Array<{ id: string; subject: string; snippet: string; sender: string }> = [];
 
     for (const msg of messages) {
       try {
+        const newsletterId = `nl_ms_${msg.id}`;
+        if (hasNewsletter(newsletterId)) continue;
+
         const subject = msg.subject || 'Untitled Newsletter';
         const senderName = msg.from?.emailAddress?.name || 'Publisher';
         const senderEmail = msg.from?.emailAddress?.address || '';
         const bodyContent = msg.body?.content || '';
         const snippet = msg.bodyPreview || '';
 
-        // Check subscription keywords
-        const isSubscription = isSubscriptionEmail({}, snippet + ' ' + bodyContent, senderEmail);
+        if (!shouldIncludeNewsletter(filter, { from: senderEmail, subject })) continue;
+
+        const headerMap = new Map<string, string>();
+        for (const header of msg.internetMessageHeaders || []) {
+          headerMap.set(String(header.name).toLowerCase(), String(header.value));
+        }
+
+        // Check subscription mail using the same classifier as Gmail/IMAP
+        const isSubscription = classifyNewsletter({
+          headers: headerMap,
+          text: snippet,
+          html: bodyContent,
+          from: senderEmail,
+          subject
+        }).isNewsletter;
 
         if (isSubscription) {
           const rawHtml = sanitizeOriginalHtml(bodyContent);
           const cleanHtml = extractCleanArticleHtml(bodyContent, snippet);
-          const categoryId = await classifyNewsletterCategory(subject, snippet, senderName, categories);
+          const categoryId = classifyNewsletterCategoryLocal(subject, snippet, `${senderName} ${senderEmail}`, categories);
           const receivedAt = new Date(msg.receivedDateTime || Date.now()).toISOString();
           const oneYearLater = new Date(new Date(receivedAt).getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
           const readingTimeMins = calculateReadingTime(snippet);
 
-          const newsletterId = `nl_ms_${msg.id}`;
-
-          insertNewsletter({
+          const { isNew } = insertNewsletter({
             id: newsletterId,
             inbox_source_id: source.id,
             category_id: categoryId,
@@ -335,16 +418,20 @@ export async function syncOutlookOAuthSource(source: InboxSource): Promise<SyncR
             expires_at: oneYearLater
           });
 
-          newCount++;
+          if (isNew) newCount++;
+          pendingLabels.push({ id: newsletterId, subject, snippet, sender: `${senderName} ${senderEmail}` });
         }
       } catch (err) {
         console.warn('Error processing Outlook message:', err);
       }
     }
 
+    await applyBatchLabels(pendingLabels, categories, provider);
+    updateInboxSyncStatus(source.id, 'idle');
     return { sourceId: source.id, sourceName: source.name, newCount };
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);
+    updateInboxSyncStatus(source.id, 'error', errorMsg);
     return { sourceId: source.id, sourceName: source.name, newCount: 0, error: errorMsg };
   }
 }
