@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { exchangeCodeForTokens } from '@/lib/oauth-service';
 import { saveOAuthSource } from '@/lib/db';
+import { getPublicOrigin } from '@/lib/public-origin';
 
 export async function GET(
   request: NextRequest,
   context: { params: Promise<{ provider: string }> }
 ) {
-  const origin = request.nextUrl.origin;
+  const origin = getPublicOrigin(request);
   try {
     const { provider } = await context.params;
     if (provider !== 'gmail' && provider !== 'outlook') {

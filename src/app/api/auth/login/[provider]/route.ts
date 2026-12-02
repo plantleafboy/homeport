@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthorizationUrl } from '@/lib/oauth-service';
+import { getPublicOrigin } from '@/lib/public-origin';
 
 export async function GET(
   request: NextRequest,
@@ -11,7 +12,7 @@ export async function GET(
       return NextResponse.json({ error: 'Unsupported provider' }, { status: 400 });
     }
 
-    const origin = request.nextUrl.origin;
+    const origin = getPublicOrigin(request);
     const authUrl = getAuthorizationUrl(provider, origin);
 
     if (!authUrl) {
