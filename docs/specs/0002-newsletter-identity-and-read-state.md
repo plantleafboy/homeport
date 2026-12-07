@@ -7,6 +7,19 @@
 This file mirrors the GitHub issue for repository history. The issue remains
 the source of truth for triage and implementation.
 
+> **Implementation amendment (2026-12-07).** The cloud control shipped as a
+> full-height floating side rail, not a compact bubble: Read on top, Archived
+> below, 64px wide, no title or descriptions because the width cannot hold
+> them. It closes on pointer leave, blur, Escape and outside pointerdown. This
+> supersedes the bubble wording in the spec; the identity, read state and
+> tombstone decisions are unchanged. The animation and full-height rail were
+> approved after the prototype on commit `6bc582b`.
+>
+> **Schema note.** SQLite cannot add `NOT NULL` to an existing column without
+> rebuilding the table, so `dedupe_key` is nullable at the schema level. The
+> migration backfills every row, the application always supplies it, and a
+> unique index enforces uniqueness where no legacy duplicates remain.
+
 ---
 ## Problem Statement
 

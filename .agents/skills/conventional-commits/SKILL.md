@@ -37,7 +37,7 @@ description: Write Conventional Commits for this repo. Use when committing work,
 - Lowercase after the colon, no trailing period.
 - 72 characters or fewer.
 - Say what changed, specifically. Avoid "update stuff" or "fixes".
-- Optional scope names the area: `sync`, `ai`, `feed`, `ui`, `db`, `settings`, `search`.
+- Optional scope names the area: `sync`, `ai`, `feed`, `ui`, `db`, `settings`, `search`, `newsletters`, `themes`, `auth`, `prototype`.
 
 ## Body
 
