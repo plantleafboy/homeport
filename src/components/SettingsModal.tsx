@@ -270,7 +270,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (data.success) {
         if (aiApiKey.trim()) setAiHasKey(true);
         setAiApiKey('');
-        setFeedbackMsg({ text: 'AI classifier saved.' });
+        onClose();
       } else {
         setFeedbackMsg({ text: data.error || 'Failed to save AI settings', isError: true });
       }
@@ -339,7 +339,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       });
       const data = await res.json();
       if (data.success) {
-        setFeedbackMsg({ text: 'Filters saved. Close settings to see the re-filtered feed.' });
+        onClose();
       } else {
         setFeedbackMsg({ text: data.error || 'Failed to save filters', isError: true });
       }
