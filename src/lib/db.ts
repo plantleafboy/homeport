@@ -3,12 +3,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { Category, CategoryTheme, InboxSource, Newsletter } from '@/types';
 import { buildNewsletterFilterSql, parseFilterList, NewsletterFilter } from './newsletter-filter';
-import {
-  applyNewsletterState,
-  buildNewsletterIdentity,
-  NewsletterProvider,
-  NewsletterState
-} from './newsletter-identity';
+import { applyNewsletterState, decideSyncAction, chooseDuplicateKeeper, NewsletterState, NewsletterStatePatch, SyncDecision } from './newsletter-state';
+import { buildNewsletterIdentity, NewsletterIdentityInput, NewsletterProvider } from './newsletter-identity';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -576,6 +572,17 @@ function parseTags(raw: unknown): string[] {
   }
 }
 
+function mapNewsletterRow(row: Record<string, unknown>): Newsletter {
+  return {
+    ...row,
+    is_archived: Boolean(row.is_archived),
+    is_read: Boolean(row.is_read),
+    read_at: (row.read_at as string) || null,
+    dedupe_key: (row.dedupe_key as string) || '',
+    tags: parseTags(row.tags)
+  } as unknown as Newsletter;
+}
+
 export function getNewsletters(options: {
   categoryId?: string;
   isArchived?: boolean;
@@ -646,14 +653,7 @@ export function getNewsletters(options: {
   `);
 
   const rows = stmt.all(...params) as Array<Record<string, unknown>>;
-  return rows.map(r => ({
-    ...r,
-    is_archived: Boolean(r.is_archived),
-    is_read: Boolean(r.is_read),
-    read_at: (r.read_at as string) || null,
-    dedupe_key: (r.dedupe_key as string) || '',
-    tags: parseTags(r.tags)
-  })) as unknown as Newsletter[];
+  return rows.map(mapNewsletterRow) as unknown as Newsletter[];
 }
 
 /**
@@ -737,14 +737,7 @@ export function getNewsletterById(id: string): Newsletter | null {
   `);
   const row = stmt.get(id) as Record<string, unknown> | undefined;
   if (!row) return null;
-  return {
-    ...row,
-    is_archived: Boolean(row.is_archived),
-    is_read: Boolean(row.is_read),
-    read_at: (row.read_at as string) || null,
-    dedupe_key: (row.dedupe_key as string) || '',
-    tags: parseTags(row.tags)
-  } as unknown as Newsletter;
+  return mapNewsletterRow(row);
 }
 
 export function getNewsletterByDedupeKey(dedupeKey: string): Newsletter | null {
@@ -759,14 +752,7 @@ export function getNewsletterByDedupeKey(dedupeKey: string): Newsletter | null {
   `).get(dedupeKey) as Record<string, unknown> | undefined;
 
   if (!row) return null;
-  return {
-    ...row,
-    is_archived: Boolean(row.is_archived),
-    is_read: Boolean(row.is_read),
-    read_at: (row.read_at as string) || null,
-    dedupe_key: (row.dedupe_key as string) || '',
-    tags: parseTags(row.tags)
-  } as unknown as Newsletter;
+  return mapNewsletterRow(row);
 }
 
 export function hasTombstone(dedupeKey: string): boolean {
@@ -774,9 +760,32 @@ export function hasTombstone(dedupeKey: string): boolean {
   return Boolean(db.prepare('SELECT 1 AS present FROM newsletter_tombstones WHERE dedupe_key = ?').get(dedupeKey));
 }
 
+export interface NewsletterSyncMatch {
+  dedupeKey: string;
+  existing: Newsletter | null;
+  action: SyncDecision;
+}
+
+/**
+ * One lookup used by every sync path: build the identity, find the best
+ * existing row, and decide whether to insert, update or skip.
+ */
+export function getNewsletterSyncMatch(input: NewsletterIdentityInput): NewsletterSyncMatch {
+  const identity = buildNewsletterIdentity(input);
+  const existing = getNewsletterByDedupeKey(identity.dedupeKey);
+  return {
+    dedupeKey: identity.dedupeKey,
+    existing,
+    action: decideSyncAction({
+      existing,
+      tombstone: hasTombstone(identity.dedupeKey)
+    })
+  };
+}
+
 export function setNewsletterState(
   id: string,
-  patch: { isRead?: boolean; isArchived?: boolean }
+  patch: NewsletterStatePatch
 ): NewsletterState | null {
   const db = getDatabase();
   const current = getNewsletterById(id);
@@ -809,34 +818,6 @@ export function setNewsletterState(
   );
 
   return next;
-}
-
-export function toggleArchive(id: string): { isArchived: boolean; expiresAt: string | null } | null {
-  const db = getDatabase();
-  const current = getNewsletterById(id);
-  if (!current) return null;
-
-  const newArchived = !current.is_archived;
-  const now = new Date().toISOString();
-  
-  // If archived, expires_at is null (never deleted).
-  // If unarchived, expires_at is restored to received_at + 365 days.
-  let expiresAt: string | null = null;
-  if (!newArchived) {
-    const receivedDate = new Date(current.received_at);
-    expiresAt = new Date(receivedDate.getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
-  }
-
-  const stmt = db.prepare(`
-    UPDATE newsletters
-    SET is_archived = ?,
-        archived_at = ?,
-        expires_at = ?
-    WHERE id = ?
-  `);
-
-  stmt.run(newArchived ? 1 : 0, newArchived ? now : null, expiresAt, id);
-  return { isArchived: newArchived, expiresAt };
 }
 
 export function purgeExpiredNewsletters(): number {
@@ -1166,7 +1147,18 @@ export function insertNewsletter(nl: Omit<Newsletter, 'created_at'>): { id: stri
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       category_id = excluded.category_id,
+      sender_name = excluded.sender_name,
+      sender_email = excluded.sender_email,
+      subject = excluded.subject,
+      snippet = excluded.snippet,
+      received_at = excluded.received_at,
+      raw_html = excluded.raw_html,
       clean_html = excluded.clean_html,
+      reading_time_mins = excluded.reading_time_mins,
+      expires_at = CASE
+        WHEN newsletters.is_archived = 1 THEN newsletters.expires_at
+        ELSE excluded.expires_at
+      END,
       dedupe_key = CASE
         WHEN newsletters.dedupe_key IS NULL OR newsletters.dedupe_key = ''
         THEN excluded.dedupe_key
@@ -1365,6 +1357,51 @@ function migrateNewsletterIdentity(db: DatabaseSync) {
     update.run(identity.dedupeKey, row.id);
   }
 
+  const duplicateKeys = db.prepare(`
+    SELECT dedupe_key
+    FROM newsletters
+    WHERE dedupe_key IS NOT NULL
+    GROUP BY dedupe_key
+    HAVING COUNT(*) > 1
+  `).all() as Array<{ dedupe_key: string }>;
+
+  let resolved = 0;
+  const deleteRow = db.prepare('DELETE FROM newsletters WHERE id = ?');
+  for (const { dedupe_key } of duplicateKeys) {
+    const rows = db.prepare(`
+      SELECT id, is_archived, is_read, received_at
+      FROM newsletters
+      WHERE dedupe_key = ?
+    `).all(dedupe_key) as Array<{
+      id: string;
+      is_archived: number;
+      is_read: number;
+      received_at: string;
+    }>;
+
+    const keeper = chooseDuplicateKeeper(
+      rows.map(row => ({
+        ...row,
+        is_archived: Boolean(row.is_archived),
+        is_read: Boolean(row.is_read)
+      }))
+    );
+
+    for (const row of rows) {
+      if (row.id !== keeper?.id) {
+        deleteRow.run(row.id);
+        resolved++;
+      }
+    }
+  }
+
+  if (resolved > 0) {
+    console.warn(
+      `[identity] resolved ${resolved} duplicate newsletter rows; ` +
+      'kept the archived/read/newest row for each identity.'
+    );
+  }
+
   db.exec('CREATE INDEX IF NOT EXISTS idx_newsletters_dedupe_key ON newsletters(dedupe_key)');
   try {
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_newsletters_dedupe_key_unique ON newsletters(dedupe_key)');
@@ -1372,21 +1409,6 @@ function migrateNewsletterIdentity(db: DatabaseSync) {
     console.warn(
       '[identity] duplicate newsletter identities prevent a unique index; ' +
       'the non-unique index and best-row lookup remain in use.'
-    );
-  }
-
-  const duplicates = db.prepare(`
-    SELECT dedupe_key, COUNT(*) AS count
-    FROM newsletters
-    WHERE dedupe_key IS NOT NULL
-    GROUP BY dedupe_key
-    HAVING COUNT(*) > 1
-  `).all() as Array<{ dedupe_key: string; count: number }>;
-
-  if (duplicates.length > 0) {
-    console.warn(
-      `[identity] ${duplicates.length} duplicate newsletter identities found; ` +
-      'lookups keep the archived/read/newest row.'
     );
   }
 }

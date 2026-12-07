@@ -4,13 +4,14 @@ import React, { useState } from 'react';
 import { ChevronDown, ChevronUp, Clock, Calendar, ExternalLink, Sparkles, Mail } from 'lucide-react';
 import { CategoryTheme, Newsletter, ViewMode } from '@/types';
 import { ensureContrast } from '@/lib/color-contrast';
+import { NewsletterStatePatch } from '@/lib/newsletter-state';
 import { NewsletterStateRail } from './NewsletterStateRail';
 
 interface NewsletterCardProps {
   newsletter: Newsletter;
   globalViewMode: ViewMode;
   theme?: CategoryTheme;
-  onUpdateState: (id: string, patch: { isRead?: boolean; isArchived?: boolean }) => void;
+  onUpdateState: (id: string, patch: NewsletterStatePatch) => void;
 }
 
 export const NewsletterCard: React.FC<NewsletterCardProps> = ({

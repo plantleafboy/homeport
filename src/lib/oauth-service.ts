@@ -1,8 +1,7 @@
-import { getSetting, saveOAuthSource, updateOAuthTokens, getCategories, insertNewsletter, updateInboxSyncStatus, getNewsletterFilter, getSyncPeriodDays, getSyncMaxMessages, hasNewsletter, updateNewsletterLabel, getNewsletterByDedupeKey, hasTombstone } from './db';
+import { getSetting, saveOAuthSource, updateOAuthTokens, getCategories, insertNewsletter, updateInboxSyncStatus, getNewsletterFilter, getSyncPeriodDays, getSyncMaxMessages, hasNewsletter, updateNewsletterLabel, getNewsletterSyncMatch } from './db';
 import { classifyNewsletter, sanitizeOriginalHtml, extractCleanArticleHtml, calculateReadingTime } from './email-parser';
 import { shouldIncludeNewsletter } from './newsletter-filter';
 import { classifyNewsletterBatch, classifyNewsletterCategoryLocal, AIProvider } from './ai-theme';
-import { buildNewsletterIdentity, decideSyncAction } from './newsletter-identity';
 import { InboxSource, SyncResult } from '@/types';
 
 export function getOAuthCredentials(provider: 'gmail' | 'outlook'): { clientId: string; clientSecret: string; isConfigured: boolean } {
@@ -256,20 +255,15 @@ export async function syncGmailOAuthSource(source: InboxSource, provider?: AIPro
         const metaSubject = metaHeaders.get('subject') || 'Untitled Newsletter';
         const metaFrom = metaHeaders.get('from') || '';
         const metaDate = metaHeaders.get('date') || new Date().toISOString();
-        const identity = buildNewsletterIdentity({
+        const match = getNewsletterSyncMatch({
           provider: 'gmail',
           publishedAt: metaDate,
           senderEmail: metaFrom,
           subject: metaSubject
         });
-        const existing = getNewsletterByDedupeKey(identity.dedupeKey);
-        const action = decideSyncAction({
-          existing,
-          tombstone: hasTombstone(identity.dedupeKey)
-        });
-        if (action === 'skip') continue;
+        if (match.action === 'skip') continue;
 
-        const newsletterId = existing?.id || providerNewsletterId;
+        const newsletterId = match.existing?.id || providerNewsletterId;
 
         const msgRes = await fetch(
           `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msgRef.id}?format=full`,
@@ -342,6 +336,7 @@ export async function syncGmailOAuthSource(source: InboxSource, provider?: AIPro
             reading_time_mins: readingTimeMins,
             is_archived: false,
             archived_at: null,
+            dedupe_key: match.dedupeKey,
             expires_at: oneYearLater
           });
 
@@ -409,20 +404,15 @@ export async function syncOutlookOAuthSource(source: InboxSource, provider?: AIP
 
         if (!shouldIncludeNewsletter(filter, { from: senderEmail, subject })) continue;
 
-        const identity = buildNewsletterIdentity({
+        const match = getNewsletterSyncMatch({
           provider: 'outlook',
           publishedAt: receivedAt,
           senderEmail,
           subject
         });
-        const existing = getNewsletterByDedupeKey(identity.dedupeKey);
-        const action = decideSyncAction({
-          existing,
-          tombstone: hasTombstone(identity.dedupeKey)
-        });
-        if (action === 'skip') continue;
+        if (match.action === 'skip') continue;
 
-        const newsletterId = existing?.id || providerNewsletterId;
+        const newsletterId = match.existing?.id || providerNewsletterId;
         const bodyContent = msg.body?.content || '';
         const snippet = msg.bodyPreview || '';
 
@@ -461,6 +451,7 @@ export async function syncOutlookOAuthSource(source: InboxSource, provider?: AIP
             reading_time_mins: readingTimeMins,
             is_archived: false,
             archived_at: null,
+            dedupe_key: match.dedupeKey,
             expires_at: oneYearLater
           });
 

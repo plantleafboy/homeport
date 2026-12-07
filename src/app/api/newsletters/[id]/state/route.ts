@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { setNewsletterState } from '@/lib/db';
+import { NewsletterStatePatch } from '@/lib/newsletter-state';
 
 export async function POST(
   request: NextRequest,
@@ -8,27 +9,30 @@ export async function POST(
   try {
     const { id } = await context.params;
     const body = await request.json().catch(() => ({}));
+    const patch: NewsletterStatePatch = {};
 
-    const hasRead = body?.isRead !== undefined;
-    const hasArchived = body?.isArchived !== undefined;
+    if (body?.isRead !== undefined) {
+      if (typeof body.isRead !== 'boolean') {
+        return NextResponse.json({ success: false, error: 'isRead must be boolean' }, { status: 400 });
+      }
+      patch.isRead = body.isRead;
+    }
 
-    if (!hasRead && !hasArchived) {
+    if (body?.isArchived !== undefined) {
+      if (typeof body.isArchived !== 'boolean') {
+        return NextResponse.json({ success: false, error: 'isArchived must be boolean' }, { status: 400 });
+      }
+      patch.isArchived = body.isArchived;
+    }
+
+    if (patch.isRead === undefined && patch.isArchived === undefined) {
       return NextResponse.json(
         { success: false, error: 'isRead or isArchived is required' },
         { status: 400 }
       );
     }
-    if (hasRead && typeof body.isRead !== 'boolean') {
-      return NextResponse.json({ success: false, error: 'isRead must be boolean' }, { status: 400 });
-    }
-    if (hasArchived && typeof body.isArchived !== 'boolean') {
-      return NextResponse.json({ success: false, error: 'isArchived must be boolean' }, { status: 400 });
-    }
 
-    const state = setNewsletterState(id, {
-      ...(hasRead ? { isRead: body.isRead } : {}),
-      ...(hasArchived ? { isArchived: body.isArchived } : {})
-    });
+    const state = setNewsletterState(id, patch);
 
     if (!state) {
       return NextResponse.json({ success: false, error: 'Newsletter not found' }, { status: 404 });

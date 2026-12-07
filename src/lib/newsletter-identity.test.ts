@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  applyNewsletterState,
-  buildNewsletterIdentity,
-  decideSyncAction
-} from './newsletter-identity';
+import { buildNewsletterIdentity } from './newsletter-identity';
+import { applyNewsletterState, chooseDuplicateKeeper, decideSyncAction } from './newsletter-state';
 
 describe('buildNewsletterIdentity', () => {
   it('is deterministic and normalises case and whitespace', () => {
@@ -40,8 +37,7 @@ describe('buildNewsletterIdentity', () => {
   });
 });
 
-describe('decideSyncAction', () => {
-  it('inserts when nothing matches', () => {
+describe('decideSyncAction', () => {  it('inserts when nothing matches', () => {
     expect(decideSyncAction({ existing: null, tombstone: false })).toBe('insert');
   });
 
@@ -53,6 +49,20 @@ describe('decideSyncAction', () => {
 
   it('updates an unread, unarchived existing newsletter', () => {
     expect(decideSyncAction({ existing: { is_read: false, is_archived: false }, tombstone: false })).toBe('update');
+  });
+});
+
+describe('chooseDuplicateKeeper', () => {
+  it('prefers archived, then read, then newest', () => {
+    const rows = [
+      { id: 'new', is_archived: false, is_read: false, received_at: '2026-12-07' },
+      { id: 'read', is_archived: false, is_read: true, received_at: '2026-12-06' },
+      { id: 'archived', is_archived: true, is_read: false, received_at: '2026-12-05' }
+    ];
+
+    expect(chooseDuplicateKeeper(rows)?.id).toBe('archived');
+    expect(chooseDuplicateKeeper(rows.filter(row => !row.is_archived))?.id).toBe('read');
+    expect(chooseDuplicateKeeper(rows.filter(row => !row.is_archived && !row.is_read))?.id).toBe('new');
   });
 });
 

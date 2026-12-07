@@ -9,6 +9,7 @@ import { SettingsModal } from '@/components/SettingsModal';
 import { ChineseCloudIcon } from '@/components/ChineseCloudIcon';
 import { HouseOfLettersIcon } from '@/components/HouseOfLettersIcon';
 import { Category, CategoryTheme, InboxSource, Newsletter, SyncResult, ViewMode } from '@/types';
+import { applyNewsletterState, NewsletterStatePatch } from '@/lib/newsletter-state';
 import { Inbox, Sparkles, RefreshCw, Filter, RotateCcw } from 'lucide-react';
 
 export default function Home() {
@@ -253,7 +254,7 @@ export default function Home() {
   // Update read/archived state for a newsletter
   const handleUpdateNewsletterState = async (
     id: string,
-    patch: { isRead?: boolean; isArchived?: boolean }
+    patch: NewsletterStatePatch
   ) => {
     const now = new Date().toISOString();
 
@@ -261,19 +262,26 @@ export default function Home() {
     setNewsletters(prev =>
       prev.map(nl => {
         if (nl.id !== id) return nl;
-        const next = { ...nl };
-        if (patch.isRead !== undefined) {
-          next.is_read = patch.isRead;
-          next.read_at = patch.isRead ? now : null;
-        }
-        if (patch.isArchived !== undefined) {
-          next.is_archived = patch.isArchived;
-          next.archived_at = patch.isArchived ? now : null;
-          next.expires_at = patch.isArchived
-            ? null
-            : new Date(new Date(nl.received_at).getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
-        }
-        return next;
+        const next = applyNewsletterState(
+          {
+            publishedAt: nl.received_at,
+            isRead: Boolean(nl.is_read),
+            readAt: nl.read_at || null,
+            isArchived: nl.is_archived,
+            archivedAt: nl.archived_at,
+            expiresAt: nl.expires_at
+          },
+          patch,
+          now
+        );
+        return {
+          ...nl,
+          is_read: next.isRead,
+          read_at: next.readAt,
+          is_archived: next.isArchived,
+          archived_at: next.archivedAt,
+          expires_at: next.expiresAt
+        };
       })
     );
 
