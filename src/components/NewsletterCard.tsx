@@ -5,22 +5,26 @@ import { ChevronDown, ChevronUp, Clock, Calendar, ExternalLink, Sparkles, Mail }
 import { CategoryTheme, Newsletter, ViewMode } from '@/types';
 import { ensureContrast } from '@/lib/color-contrast';
 import { NewsletterStatePatch } from '@/lib/newsletter-state';
+import { formatNewsletterDate } from '@/lib/format-date';
 import { NewsletterStateRail } from './NewsletterStateRail';
+import { NewsletterStatePill } from './NewsletterStatePill';
 
 interface NewsletterCardProps {
   newsletter: Newsletter;
   globalViewMode: ViewMode;
   theme?: CategoryTheme;
   onUpdateState: (id: string, patch: NewsletterStatePatch) => void;
+  defaultExpanded?: boolean;
 }
 
 export const NewsletterCard: React.FC<NewsletterCardProps> = ({
   newsletter,
   globalViewMode,
   theme,
-  onUpdateState
+  onUpdateState,
+  defaultExpanded = false
 }) => {
-  const [isExpanded, setIsExpanded] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(defaultExpanded);
   const [cardViewMode, setCardViewMode] = useState<ViewMode | null>(null);
 
   // Active view mode: either card-specific override or global default
@@ -33,19 +37,6 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
     body: ensureContrast(theme.palette.textSecondary, theme.palette.card),
     badge: ensureContrast(theme.palette.badgeText, theme.palette.badgeBg)
   } : null;
-
-  const formatDate = (dateString: string) => {
-    try {
-      const date = new Date(dateString);
-      return date.toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric'
-      });
-    } catch {
-      return dateString;
-    }
-  };
 
   // Compute days left until 1-year expiry
   const getExpiryLabel = () => {
@@ -128,7 +119,7 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
               style={themedColors ? { color: themedColors.body } : undefined}
             >
               <Calendar className="w-3 h-3" />
-              {formatDate(newsletter.received_at)}
+              {formatNewsletterDate(newsletter.received_at)}
             </span>
             <span
               className="text-stone-400 flex items-center gap-1 text-[11px]"
@@ -240,27 +231,37 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
         </div>
       )}
 
-      {/* Card Footer Expand/Collapse Toggle */}
+      {/* Card Footer Read/Archive and Collapse Controls */}
       <div
         className="px-5 py-3 border-t border-stone-100 dark:border-stone-800/40 bg-stone-50/50 dark:bg-stone-800/20 flex items-center justify-between text-xs text-stone-500"
         style={themedColors ? { color: themedColors.body } : undefined}
       >
-        <button
-          onClick={() => setIsExpanded(!isExpanded)}
-          className="flex items-center gap-1 hover:text-stone-900 dark:hover:text-stone-100 font-medium transition-colors"
-        >
-          {isExpanded ? (
-            <>
+        {isExpanded ? (
+          <div className="flex items-center gap-2">
+            <NewsletterStatePill
+              isRead={Boolean(newsletter.is_read)}
+              isArchived={newsletter.is_archived}
+              onToggleRead={() => onUpdateState(newsletter.id, { isRead: !newsletter.is_read })}
+              onToggleArchive={() => onUpdateState(newsletter.id, { isArchived: !newsletter.is_archived })}
+            />
+            <button
+              onClick={() => setIsExpanded(false)}
+              aria-label="Collapse article"
+              title="Collapse article"
+              className="flex items-center justify-center rounded-full p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-800 dark:hover:bg-stone-800 dark:hover:text-stone-200 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/50"
+            >
               <ChevronUp className="w-4 h-4" />
-              <span>Collapse Article</span>
-            </>
-          ) : (
-            <>
-              <ChevronDown className="w-4 h-4" />
-              <span>Read Full Article</span>
-            </>
-          )}
-        </button>
+            </button>
+          </div>
+        ) : (
+          <button
+            onClick={() => setIsExpanded(true)}
+            className="flex items-center gap-1 hover:text-stone-900 dark:hover:text-stone-100 font-medium transition-colors"
+          >
+            <ChevronDown className="w-4 h-4" />
+            <span>Read Full Article</span>
+          </button>
+        )}
 
         <span className="text-[11px] text-stone-400 font-mono">
           ID: {newsletter.id.substring(0, 16)}

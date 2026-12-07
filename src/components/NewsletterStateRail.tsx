@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { BookOpen, Check, Cloud } from 'lucide-react';
 import { Newsletter } from '@/types';
 import { NewsletterStatePatch } from '@/lib/newsletter-state';
+import { usePopoverDismiss } from '@/lib/use-popover-dismiss';
 import { TracingCloudIcon } from './TracingCloudIcon';
 
 interface NewsletterStateRailProps {
@@ -22,34 +23,17 @@ export const NewsletterStateRail: React.FC<NewsletterStateRailProps> = ({
   children
 }) => {
   const [open, setOpen] = useState(false);
-  const wrapperRef = useRef<HTMLDivElement>(null);
+  const { wrapperRef, onBlurCapture, onKeyDown } = usePopoverDismiss(open, setOpen);
   const isRead = Boolean(newsletter.is_read);
   const isArchived = newsletter.is_archived;
-
-  useEffect(() => {
-    if (!open) return;
-    const closeOnOutside = (event: PointerEvent) => {
-      if (wrapperRef.current && !wrapperRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    window.addEventListener('pointerdown', closeOnOutside);
-    return () => window.removeEventListener('pointerdown', closeOnOutside);
-  }, [open]);
 
   return (
     <div
       ref={wrapperRef}
       className="relative"
       onMouseLeave={() => setOpen(false)}
-      onBlurCapture={event => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-          setOpen(false);
-        }
-      }}
-      onKeyDown={event => {
-        if (event.key === 'Escape') setOpen(false);
-      }}
+      onBlurCapture={onBlurCapture}
+      onKeyDown={onKeyDown}
     >
       {children}
 
