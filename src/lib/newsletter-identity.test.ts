@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildNewsletterIdentity } from './newsletter-identity';
-import { applyNewsletterState, chooseDuplicateKeeper, decideSyncAction } from './newsletter-state';
+import { applyNewsletterState, buildNewsletterViewClause, chooseDuplicateKeeper, decideSyncAction, getNewsletterPlacement, newsletterBelongsInView } from './newsletter-state';
 
 describe('buildNewsletterIdentity', () => {
   it('is deterministic and normalises case and whitespace', () => {
@@ -37,7 +37,8 @@ describe('buildNewsletterIdentity', () => {
   });
 });
 
-describe('decideSyncAction', () => {  it('inserts when nothing matches', () => {
+describe('decideSyncAction', () => {
+  it('inserts when nothing matches', () => {
     expect(decideSyncAction({ existing: null, tombstone: false })).toBe('insert');
   });
 
@@ -63,6 +64,65 @@ describe('chooseDuplicateKeeper', () => {
     expect(chooseDuplicateKeeper(rows)?.id).toBe('archived');
     expect(chooseDuplicateKeeper(rows.filter(row => !row.is_archived))?.id).toBe('read');
     expect(chooseDuplicateKeeper(rows.filter(row => !row.is_archived && !row.is_read))?.id).toBe('new');
+  });
+});
+
+describe('getNewsletterPlacement', () => {
+  it('puts unread, unarchived newsletters in the feed', () => {
+    expect(getNewsletterPlacement({ is_read: false, is_archived: false })).toBe('feed');
+  });
+
+  it('treats read-only newsletters as read', () => {
+    expect(getNewsletterPlacement({ is_read: true, is_archived: false })).toBe('read');
+  });
+
+  it('lets archived win over read', () => {
+    expect(getNewsletterPlacement({ is_read: false, is_archived: true })).toBe('archived');
+    expect(getNewsletterPlacement({ is_read: true, is_archived: true })).toBe('archived');
+  });
+});
+
+describe('newsletterBelongsInView', () => {
+  const rows = {
+    feed: { is_read: false, is_archived: false },
+    read: { is_read: true, is_archived: false },
+    archived: { is_read: false, is_archived: true }
+  };
+
+  it('keeps only unread, unarchived rows in the feed', () => {
+    expect(newsletterBelongsInView('feed', rows.feed)).toBe(true);
+    expect(newsletterBelongsInView('feed', rows.read)).toBe(false);
+    expect(newsletterBelongsInView('feed', rows.archived)).toBe(false);
+  });
+
+  it('keeps read and archived rows in the archive view', () => {
+    expect(newsletterBelongsInView('archive', rows.feed)).toBe(false);
+    expect(newsletterBelongsInView('archive', rows.read)).toBe(true);
+    expect(newsletterBelongsInView('archive', rows.archived)).toBe(true);
+  });
+
+  it('keeps every row in the all view', () => {
+    expect(newsletterBelongsInView('all', rows.feed)).toBe(true);
+    expect(newsletterBelongsInView('all', rows.read)).toBe(true);
+    expect(newsletterBelongsInView('all', rows.archived)).toBe(true);
+  });
+});
+
+describe('buildNewsletterViewClause', () => {
+  it('excludes read and archived rows from the feed', () => {
+    expect(buildNewsletterViewClause('feed')).toBe(
+      '(COALESCE(n.is_read, 0) = 0 AND COALESCE(n.is_archived, 0) = 0)'
+    );
+  });
+
+  it('includes read or archived rows in the archive view', () => {
+    expect(buildNewsletterViewClause('archive')).toBe(
+      '(COALESCE(n.is_read, 0) = 1 OR COALESCE(n.is_archived, 0) = 1)'
+    );
+  });
+
+  it('adds no predicate for the all view', () => {
+    expect(buildNewsletterViewClause('all')).toBeNull();
   });
 });
 

@@ -1,5 +1,9 @@
 export type SyncDecision = 'insert' | 'update' | 'skip';
 
+export type NewsletterView = 'feed' | 'archive' | 'all';
+
+export type NewsletterPlacement = 'feed' | 'read' | 'archived';
+
 export interface NewsletterStatePatch {
   isRead?: boolean;
   isArchived?: boolean;
@@ -44,6 +48,47 @@ export function decideSyncAction(input: {
   if (!input.existing) return 'insert';
   if (input.existing.is_read || input.existing.is_archived) return 'skip';
   return 'update';
+}
+
+/**
+ * Where a newsletter belongs in the app. Archived wins over read: a newsletter
+ * that is both appears once, as an archived card.
+ */
+export function getNewsletterPlacement(newsletter: {
+  is_read?: boolean;
+  is_archived?: boolean;
+}): NewsletterPlacement {
+  if (newsletter.is_archived) return 'archived';
+  if (newsletter.is_read) return 'read';
+  return 'feed';
+}
+
+/**
+ * Whether a newsletter is visible in a view. The feed is the unread queue;
+ * the archive view holds anything read or permanently archived.
+ */
+export function newsletterBelongsInView(
+  view: NewsletterView,
+  newsletter: { is_read?: boolean; is_archived?: boolean }
+): boolean {
+  if (view === 'all') return true;
+  const placement = getNewsletterPlacement(newsletter);
+  return view === 'archive' ? placement !== 'feed' : placement === 'feed';
+}
+
+/**
+ * SQL predicate for a view. The list query and the count query share it so the
+ * visible rows and the header badge cannot disagree. COALESCE keeps legacy
+ * NULL flags in step with the client placement rules.
+ */
+export function buildNewsletterViewClause(view: NewsletterView): string | null {
+  if (view === 'feed') {
+    return '(COALESCE(n.is_read, 0) = 0 AND COALESCE(n.is_archived, 0) = 0)';
+  }
+  if (view === 'archive') {
+    return '(COALESCE(n.is_read, 0) = 1 OR COALESCE(n.is_archived, 0) = 1)';
+  }
+  return null;
 }
 
 /**

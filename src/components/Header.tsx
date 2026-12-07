@@ -15,9 +15,9 @@ interface HeaderProps {
   refreshProvider: 'ollama' | 'gemini';
   isRefreshing: boolean;
   onOpenSettings: () => void;
-  archivedOnly: boolean;
-  onToggleArchivedOnly: () => void;
-  archivedCount: number;
+  archiveView: boolean;
+  onToggleArchiveView: () => void;
+  archiveCount: number;
   sources: InboxSource[];
   activeSourceIds: string[];
   onToggleSource: (id: string) => void;
@@ -34,9 +34,9 @@ export const Header: React.FC<HeaderProps> = ({
   refreshProvider,
   isRefreshing,
   onOpenSettings,
-  archivedOnly,
-  onToggleArchivedOnly,
-  archivedCount,
+  archiveView,
+  onToggleArchiveView,
+  archiveCount,
   sources,
   activeSourceIds,
   onToggleSource,
@@ -142,21 +142,21 @@ export const Header: React.FC<HeaderProps> = ({
             />
           </div>
 
-          {/* Cloud Archive Filter Button (Pure SVG icon, no nested button) */}
+          {/* Read & Archived View Toggle (Pure SVG icon, no nested button) */}
           <button
-            onClick={onToggleArchivedOnly}
-            title={archivedOnly ? 'Show all newsletters' : 'Show permanent cloud archives'}
+            onClick={onToggleArchiveView}
+            title={archiveView ? 'Show the unread feed' : 'Show read and permanently archived newsletters'}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-              archivedOnly
+              archiveView
                 ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300 ring-1 ring-amber-400/40'
                 : 'text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800'
             }`}
           >
-            <ChineseCloudIcon size={18} isArchived={archivedOnly} className="!p-0" />
-            <span className="hidden md:inline">Archived</span>
-            {archivedCount > 0 && (
+            <ChineseCloudIcon size={18} isArchived={archiveView} className="!p-0" />
+            <span className="hidden md:inline">Read &amp; Archived</span>
+            {archiveCount > 0 && (
               <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-mono">
-                {archivedCount}
+                {archiveCount}
               </span>
             )}
           </button>

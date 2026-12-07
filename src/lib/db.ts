@@ -3,7 +3,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { Category, CategoryTheme, InboxSource, Newsletter } from '@/types';
 import { buildNewsletterFilterSql, parseFilterList, NewsletterFilter } from './newsletter-filter';
-import { applyNewsletterState, decideSyncAction, chooseDuplicateKeeper, NewsletterState, NewsletterStatePatch, SyncDecision } from './newsletter-state';
+import { applyNewsletterState, buildNewsletterViewClause, decideSyncAction, chooseDuplicateKeeper, NewsletterState, NewsletterStatePatch, NewsletterView, SyncDecision } from './newsletter-state';
 import { buildNewsletterIdentity, NewsletterIdentityInput, NewsletterProvider } from './newsletter-identity';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
@@ -583,15 +583,21 @@ function mapNewsletterRow(row: Record<string, unknown>): Newsletter {
   } as unknown as Newsletter;
 }
 
-export function getNewsletters(options: {
+interface NewsletterQueryOptions {
   categoryId?: string;
-  isArchived?: boolean;
   search?: string;
   sourceIds?: string[];
-  limit?: number;
-  offset?: number;
-} = {}): Newsletter[] {
-  const db = getDatabase();
+}
+
+/**
+ * Category, view, source, search and read-time filter conditions shared by the
+ * list and count queries.
+ */
+function buildNewsletterWhere(
+  options: NewsletterQueryOptions,
+  view: NewsletterView,
+  extraClause?: string
+): { whereClause: string; params: (string | number)[] } {
   const conditions: string[] = [];
   const params: (string | number)[] = [];
 
@@ -600,10 +606,9 @@ export function getNewsletters(options: {
     params.push(options.categoryId);
   }
 
-  if (options.isArchived !== undefined) {
-    conditions.push('n.is_archived = ?');
-    params.push(options.isArchived ? 1 : 0);
-  }
+  const viewClause = buildNewsletterViewClause(view);
+  if (viewClause) conditions.push(viewClause);
+  if (extraClause) conditions.push(extraClause);
 
   if (options.sourceIds && options.sourceIds.length > 0) {
     const includesSample = options.sourceIds.includes('sample');
@@ -636,11 +641,21 @@ export function getNewsletters(options: {
     params.push(...filterSql.params);
   }
 
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  return {
+    whereClause: conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '',
+    params
+  };
+}
+
+export function getNewsletters(options: NewsletterQueryOptions & {
+  view?: NewsletterView;
+  limit?: number;
+  offset?: number;
+} = {}): Newsletter[] {
+  const db = getDatabase();
+  const { whereClause, params } = buildNewsletterWhere(options, options.view ?? 'all');
   const limit = options.limit || 50;
   const offset = options.offset || 0;
-
-  params.push(limit, offset);
 
   const stmt = db.prepare(`
     SELECT n.*, c.name as category_name, s.name as source_name
@@ -652,8 +667,39 @@ export function getNewsletters(options: {
     LIMIT ? OFFSET ?
   `);
 
-  const rows = stmt.all(...params) as Array<Record<string, unknown>>;
+  const rows = stmt.all(...params, limit, offset) as Array<Record<string, unknown>>;
   return rows.map(mapNewsletterRow) as unknown as Newsletter[];
+}
+
+/**
+ * Totals for the feed and archive views under the same filters, ignoring the
+ * page limit so the header badge and section counts describe the whole view.
+ * Archive rows are split into read-only and archived (a row that is both is
+ * counted as archived), and `archive` is their sum.
+ */
+export function countNewsletters(options: NewsletterQueryOptions = {}): {
+  feed: number;
+  read: number;
+  archived: number;
+  archive: number;
+} {
+  const db = getDatabase();
+
+  const count = (view: NewsletterView, extraClause?: string) => {
+    const { whereClause, params } = buildNewsletterWhere(options, view, extraClause);
+    const row = db.prepare(`
+      SELECT COUNT(*) AS total
+      FROM newsletters n
+      ${whereClause}
+    `).get(...params) as { total: number } | undefined;
+    return row?.total ?? 0;
+  };
+
+  const feed = count('feed');
+  const read = count('archive', 'COALESCE(n.is_archived, 0) = 0');
+  const archived = count('archive', 'COALESCE(n.is_archived, 0) = 1');
+
+  return { feed, read, archived, archive: read + archived };
 }
 
 /**
