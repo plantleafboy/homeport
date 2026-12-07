@@ -81,6 +81,9 @@ export interface Newsletter {
   reading_time_mins: number;
   is_archived: boolean;
   archived_at: string | null;
+  is_read?: boolean;
+  read_at?: string | null;
+  dedupe_key?: string;
   expires_at: string | null; // null if archived, or 365 days from received_at
   created_at: string;
   tags?: string[];

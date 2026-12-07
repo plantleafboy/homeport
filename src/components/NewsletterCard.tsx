@@ -4,22 +4,20 @@ import React, { useState } from 'react';
 import { ChevronDown, ChevronUp, Clock, Calendar, ExternalLink, Sparkles, Mail } from 'lucide-react';
 import { CategoryTheme, Newsletter, ViewMode } from '@/types';
 import { ensureContrast } from '@/lib/color-contrast';
-import { ChineseCloudButton } from './ChineseCloudIcon';
+import { NewsletterStateRail } from './NewsletterStateRail';
 
 interface NewsletterCardProps {
   newsletter: Newsletter;
   globalViewMode: ViewMode;
   theme?: CategoryTheme;
-  onToggleArchive: (id: string) => void;
-  isArchiving?: boolean;
+  onUpdateState: (id: string, patch: { isRead?: boolean; isArchived?: boolean }) => void;
 }
 
 export const NewsletterCard: React.FC<NewsletterCardProps> = ({
   newsletter,
   globalViewMode,
   theme,
-  onToggleArchive,
-  isArchiving = false
+  onUpdateState
 }) => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [cardViewMode, setCardViewMode] = useState<ViewMode | null>(null);
@@ -70,15 +68,16 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
   } : {};
 
   return (
+    <NewsletterStateRail newsletter={newsletter} onUpdateState={onUpdateState}>
     <article
       style={themedCardStyle}
       className={`group transition-all duration-300 border mb-6 bg-white dark:bg-stone-900 border-stone-200/70 dark:border-stone-800/80 rounded-xl overflow-hidden hover:border-stone-300 dark:hover:border-stone-700 ${
         newsletter.is_archived ? 'ring-1 ring-amber-400/30' : ''
-      }`}
+      } ${newsletter.is_read ? 'opacity-90' : ''}`}
     >
       {/* Card Header & Metadata */}
       <div className="p-5 sm:p-6 pb-4">
-        <div className="flex items-center justify-between gap-3 mb-3">
+        <div className="flex items-center justify-between gap-3 mb-3 pr-14">
           
           {/* Sender & Category */}
           <div className="flex items-center gap-2 flex-wrap text-xs">
@@ -98,6 +97,11 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
                 className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300"
               >
                 {newsletter.category_name}
+              </span>
+            )}
+            {newsletter.is_read && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                Read
               </span>
             )}
             {newsletter.tags && newsletter.tags.length > 0 && (
@@ -134,7 +138,7 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
             </span>
           </div>
 
-          {/* Cloud Archive Action & Expiry Status */}
+          {/* Expiry Status */}
           <div className="flex items-center gap-2">
             <span
               className={`text-[11px] font-mono transition-colors hidden md:inline ${
@@ -146,18 +150,6 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
             >
               {getExpiryLabel()}
             </span>
-
-            {/* Chinese Cloud Icon Archive Button */}
-            <ChineseCloudButton
-              isArchived={newsletter.is_archived}
-              onClick={() => onToggleArchive(newsletter.id)}
-              size={32}
-              title={
-                newsletter.is_archived
-                  ? 'Permanently preserved in Cloud (click to unarchive)'
-                  : 'Preserve in Cloud (stops 1-year automatic deletion)'
-              }
-            />
           </div>
 
         </div>
@@ -274,5 +266,6 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
         </span>
       </div>
     </article>
+    </NewsletterStateRail>
   );
 };

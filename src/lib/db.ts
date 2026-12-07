@@ -3,6 +3,12 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { Category, CategoryTheme, InboxSource, Newsletter } from '@/types';
 import { buildNewsletterFilterSql, parseFilterList, NewsletterFilter } from './newsletter-filter';
+import {
+  applyNewsletterState,
+  buildNewsletterIdentity,
+  NewsletterProvider,
+  NewsletterState
+} from './newsletter-identity';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -84,17 +90,39 @@ function initializeSchema(db: DatabaseSync) {
       reading_time_mins INTEGER DEFAULT 3,
       is_archived INTEGER DEFAULT 0,
       archived_at TEXT,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      read_at TEXT,
+      dedupe_key TEXT,
       expires_at TEXT,
       tags TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL
     );
   `);
 
-  // Existing databases predate the tags column.
+  // Existing databases predate the tags and identity columns.
   const newsletterColumns = db.prepare('PRAGMA table_info(newsletters)').all() as Array<{ name: string }>;
   if (!newsletterColumns.some(column => column.name === 'tags')) {
     db.exec("ALTER TABLE newsletters ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
   }
+  if (!newsletterColumns.some(column => column.name === 'is_read')) {
+    db.exec('ALTER TABLE newsletters ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!newsletterColumns.some(column => column.name === 'read_at')) {
+    db.exec('ALTER TABLE newsletters ADD COLUMN read_at TEXT');
+  }
+  if (!newsletterColumns.some(column => column.name === 'dedupe_key')) {
+    db.exec('ALTER TABLE newsletters ADD COLUMN dedupe_key TEXT');
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS newsletter_tombstones (
+      dedupe_key TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      first_seen_at TEXT,
+      reason TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
 
   // Settings
   db.exec(`
@@ -131,6 +159,7 @@ function initializeSchema(db: DatabaseSync) {
   // Seed default data if empty
   seedInitialData(db);
   migrateCategories(db);
+  migrateNewsletterIdentity(db);
 }
 
 function seedInitialData(db: DatabaseSync) {
@@ -620,6 +649,9 @@ export function getNewsletters(options: {
   return rows.map(r => ({
     ...r,
     is_archived: Boolean(r.is_archived),
+    is_read: Boolean(r.is_read),
+    read_at: (r.read_at as string) || null,
+    dedupe_key: (r.dedupe_key as string) || '',
     tags: parseTags(r.tags)
   })) as unknown as Newsletter[];
 }
@@ -708,8 +740,75 @@ export function getNewsletterById(id: string): Newsletter | null {
   return {
     ...row,
     is_archived: Boolean(row.is_archived),
+    is_read: Boolean(row.is_read),
+    read_at: (row.read_at as string) || null,
+    dedupe_key: (row.dedupe_key as string) || '',
     tags: parseTags(row.tags)
   } as unknown as Newsletter;
+}
+
+export function getNewsletterByDedupeKey(dedupeKey: string): Newsletter | null {
+  const db = getDatabase();
+  const row = db.prepare(`
+    SELECT n.*, c.name as category_name
+    FROM newsletters n
+    LEFT JOIN categories c ON n.category_id = c.id
+    WHERE n.dedupe_key = ?
+    ORDER BY n.is_archived DESC, n.is_read DESC, n.received_at DESC
+    LIMIT 1
+  `).get(dedupeKey) as Record<string, unknown> | undefined;
+
+  if (!row) return null;
+  return {
+    ...row,
+    is_archived: Boolean(row.is_archived),
+    is_read: Boolean(row.is_read),
+    read_at: (row.read_at as string) || null,
+    dedupe_key: (row.dedupe_key as string) || '',
+    tags: parseTags(row.tags)
+  } as unknown as Newsletter;
+}
+
+export function hasTombstone(dedupeKey: string): boolean {
+  const db = getDatabase();
+  return Boolean(db.prepare('SELECT 1 AS present FROM newsletter_tombstones WHERE dedupe_key = ?').get(dedupeKey));
+}
+
+export function setNewsletterState(
+  id: string,
+  patch: { isRead?: boolean; isArchived?: boolean }
+): NewsletterState | null {
+  const db = getDatabase();
+  const current = getNewsletterById(id);
+  if (!current) return null;
+
+  const next = applyNewsletterState(
+    {
+      publishedAt: current.received_at,
+      isRead: Boolean(current.is_read),
+      readAt: current.read_at || null,
+      isArchived: current.is_archived,
+      archivedAt: current.archived_at,
+      expiresAt: current.expires_at
+    },
+    patch,
+    new Date().toISOString()
+  );
+
+  db.prepare(`
+    UPDATE newsletters
+    SET is_read = ?, read_at = ?, is_archived = ?, archived_at = ?, expires_at = ?
+    WHERE id = ?
+  `).run(
+    next.isRead ? 1 : 0,
+    next.readAt,
+    next.isArchived ? 1 : 0,
+    next.archivedAt,
+    next.expiresAt,
+    id
+  );
+
+  return next;
 }
 
 export function toggleArchive(id: string): { isArchived: boolean; expiresAt: string | null } | null {
@@ -743,6 +842,28 @@ export function toggleArchive(id: string): { isArchived: boolean; expiresAt: str
 export function purgeExpiredNewsletters(): number {
   const db = getDatabase();
   const now = new Date().toISOString();
+
+  const expiredRead = db.prepare(`
+    SELECT n.dedupe_key, n.received_at, COALESCE(s.provider, 'unknown') AS provider
+    FROM newsletters n
+    LEFT JOIN inbox_sources s ON s.id = n.inbox_source_id
+    WHERE n.is_archived = 0
+      AND n.expires_at IS NOT NULL
+      AND n.expires_at < ?
+      AND n.is_read = 1
+      AND n.dedupe_key IS NOT NULL
+  `).all(now) as Array<{ dedupe_key: string; received_at: string; provider: string }>;
+
+  const insertTombstone = db.prepare(`
+    INSERT INTO newsletter_tombstones (dedupe_key, provider, first_seen_at, reason, created_at)
+    VALUES (?, ?, ?, 'read', ?)
+    ON CONFLICT(dedupe_key) DO NOTHING
+  `);
+
+  for (const row of expiredRead) {
+    insertTombstone.run(row.dedupe_key, row.provider, row.received_at, now);
+  }
+
   const stmt = db.prepare(`
     DELETE FROM newsletters
     WHERE is_archived = 0
@@ -1022,15 +1143,35 @@ export function insertNewsletter(nl: Omit<Newsletter, 'created_at'>): { id: stri
   // Upserts refresh existing rows, so check first: only genuinely new rows should
   // be reported as "new" to the sync result.
   const existing = db.prepare('SELECT 1 AS present FROM newsletters WHERE id = ?').get(nl.id);
+  const provider: NewsletterProvider = nl.inbox_source_id
+    ? normalizeProvider(
+        (db.prepare('SELECT provider FROM inbox_sources WHERE id = ?').get(nl.inbox_source_id) as
+          | { provider: string }
+          | undefined)?.provider
+      )
+    : 'sample';
+  const dedupeKey = nl.dedupe_key || buildNewsletterIdentity({
+    provider,
+    publishedAt: nl.received_at,
+    senderEmail: nl.sender_email,
+    subject: nl.subject
+  }).dedupeKey;
+
   const stmt = db.prepare(`
     INSERT INTO newsletters (
       id, inbox_source_id, category_id, sender_name, sender_email,
       subject, snippet, received_at, raw_html, clean_html,
-      reading_time_mins, is_archived, archived_at, expires_at, tags, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      reading_time_mins, is_archived, archived_at, is_read, read_at,
+      dedupe_key, expires_at, tags, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       category_id = excluded.category_id,
       clean_html = excluded.clean_html,
+      dedupe_key = CASE
+        WHEN newsletters.dedupe_key IS NULL OR newsletters.dedupe_key = ''
+        THEN excluded.dedupe_key
+        ELSE newsletters.dedupe_key
+      END,
       tags = CASE WHEN excluded.tags = '[]' THEN newsletters.tags ELSE excluded.tags END
   `);
 
@@ -1048,6 +1189,9 @@ export function insertNewsletter(nl: Omit<Newsletter, 'created_at'>): { id: stri
     nl.reading_time_mins,
     nl.is_archived ? 1 : 0,
     nl.archived_at,
+    nl.is_read ? 1 : 0,
+    nl.read_at || null,
+    dedupeKey,
     nl.expires_at,
     JSON.stringify(nl.tags || []),
     now
@@ -1180,6 +1324,69 @@ function migrateCategories(db: DatabaseSync) {
       'A slightly dimmed Monokai-inspired editorial dark theme',
       new Date().toISOString(),
       theme.category_id
+    );
+  }
+}
+
+function normalizeProvider(value: unknown): NewsletterProvider {
+  if (value === 'gmail' || value === 'outlook' || value === 'imap') return value;
+  return 'unknown';
+}
+
+function migrateNewsletterIdentity(db: DatabaseSync) {
+  const rows = db.prepare(`
+    SELECT n.id, n.received_at, n.sender_email, n.subject, n.dedupe_key,
+           n.inbox_source_id, s.provider AS source_provider
+    FROM newsletters n
+    LEFT JOIN inbox_sources s ON s.id = n.inbox_source_id
+  `).all() as Array<{
+    id: string;
+    received_at: string;
+    sender_email: string;
+    subject: string;
+    dedupe_key: string | null;
+    inbox_source_id: string | null;
+    source_provider: string | null;
+  }>;
+
+  const update = db.prepare('UPDATE newsletters SET dedupe_key = ? WHERE id = ?');
+
+  for (const row of rows) {
+    if (row.dedupe_key) continue;
+    const provider: NewsletterProvider = row.inbox_source_id
+      ? normalizeProvider(row.source_provider)
+      : 'sample';
+    const identity = buildNewsletterIdentity({
+      provider,
+      publishedAt: row.received_at,
+      senderEmail: row.sender_email,
+      subject: row.subject
+    });
+    update.run(identity.dedupeKey, row.id);
+  }
+
+  db.exec('CREATE INDEX IF NOT EXISTS idx_newsletters_dedupe_key ON newsletters(dedupe_key)');
+  try {
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_newsletters_dedupe_key_unique ON newsletters(dedupe_key)');
+  } catch {
+    console.warn(
+      '[identity] duplicate newsletter identities prevent a unique index; ' +
+      'the non-unique index and best-row lookup remain in use.'
+    );
+  }
+
+  const duplicates = db.prepare(`
+    SELECT dedupe_key, COUNT(*) AS count
+    FROM newsletters
+    WHERE dedupe_key IS NOT NULL
+    GROUP BY dedupe_key
+    HAVING COUNT(*) > 1
+  `).all() as Array<{ dedupe_key: string; count: number }>;
+
+  if (duplicates.length > 0) {
+    console.warn(
+      `[identity] ${duplicates.length} duplicate newsletter identities found; ` +
+      'lookups keep the archived/read/newest row.'
     );
   }
 }

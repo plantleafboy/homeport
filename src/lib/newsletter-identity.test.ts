@@ -1,0 +1,102 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applyNewsletterState,
+  buildNewsletterIdentity,
+  decideSyncAction
+} from './newsletter-identity';
+
+describe('buildNewsletterIdentity', () => {
+  it('is deterministic and normalises case and whitespace', () => {
+    const first = buildNewsletterIdentity({
+      provider: 'gmail',
+      publishedAt: '2026-12-07T10:00:00.000Z',
+      senderEmail: 'Digest@Example.com',
+      subject: '  Issue   #184  '
+    });
+    const second = buildNewsletterIdentity({
+      provider: 'gmail',
+      publishedAt: '2026-12-07T10:00:00Z',
+      senderEmail: ' digest@example.com ',
+      subject: 'issue #184'
+    });
+
+    expect(first.dedupeKey).toBe(second.dedupeKey);
+    expect(first.dedupeKey).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('separates providers and subjects', () => {
+    const base = {
+      publishedAt: '2026-12-07T10:00:00.000Z',
+      senderEmail: 'digest@example.com',
+      subject: 'Issue #184'
+    };
+
+    const gmail = buildNewsletterIdentity({ ...base, provider: 'gmail' });
+    const outlook = buildNewsletterIdentity({ ...base, provider: 'outlook' });
+    const different = buildNewsletterIdentity({ ...base, provider: 'gmail', subject: 'Issue #185' });
+
+    expect(gmail.dedupeKey).not.toBe(outlook.dedupeKey);
+    expect(gmail.dedupeKey).not.toBe(different.dedupeKey);
+  });
+});
+
+describe('decideSyncAction', () => {
+  it('inserts when nothing matches', () => {
+    expect(decideSyncAction({ existing: null, tombstone: false })).toBe('insert');
+  });
+
+  it('skips read, archived and tombstoned newsletters', () => {
+    expect(decideSyncAction({ existing: { is_read: true, is_archived: false }, tombstone: false })).toBe('skip');
+    expect(decideSyncAction({ existing: { is_read: false, is_archived: true }, tombstone: false })).toBe('skip');
+    expect(decideSyncAction({ existing: null, tombstone: true })).toBe('skip');
+  });
+
+  it('updates an unread, unarchived existing newsletter', () => {
+    expect(decideSyncAction({ existing: { is_read: false, is_archived: false }, tombstone: false })).toBe('update');
+  });
+});
+
+describe('applyNewsletterState', () => {
+  const base = {
+    publishedAt: '2026-12-07T10:00:00.000Z',
+    isRead: false,
+    readAt: null,
+    isArchived: false,
+    archivedAt: null,
+    expiresAt: '2027-12-07T10:00:00.000Z'
+  };
+  const now = '2026-12-08T09:00:00.000Z';
+
+  it('toggles read without changing archive state', () => {
+    const read = applyNewsletterState(base, { isRead: true }, now);
+    expect(read.isRead).toBe(true);
+    expect(read.readAt).toBe(now);
+    expect(read.isArchived).toBe(false);
+    expect(read.expiresAt).toBe(base.expiresAt);
+
+    const unread = applyNewsletterState(
+      { ...read, publishedAt: base.publishedAt },
+      { isRead: false },
+      now
+    );
+    expect(unread.isRead).toBe(false);
+    expect(unread.readAt).toBeNull();
+  });
+
+  it('archives without expiring and restores expiry on unarchive', () => {
+    const archived = applyNewsletterState(base, { isArchived: true }, now);
+    expect(archived.isArchived).toBe(true);
+    expect(archived.archivedAt).toBe(now);
+    expect(archived.expiresAt).toBeNull();
+    expect(archived.isRead).toBe(false);
+
+    const unarchived = applyNewsletterState(
+      { ...archived, publishedAt: base.publishedAt },
+      { isArchived: false },
+      now
+    );
+    expect(unarchived.isArchived).toBe(false);
+    expect(unarchived.archivedAt).toBeNull();
+    expect(unarchived.expiresAt).toBe('2027-12-07T10:00:00.000Z');
+  });
+});

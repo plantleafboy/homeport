@@ -250,25 +250,39 @@ export default function Home() {
     return counts;
   }, [newsletters]);
 
-  // Toggle Cloud Archive (permanent retention)
-  const handleToggleArchive = async (id: string) => {
+  // Update read/archived state for a newsletter
+  const handleUpdateNewsletterState = async (
+    id: string,
+    patch: { isRead?: boolean; isArchived?: boolean }
+  ) => {
+    const now = new Date().toISOString();
+
     // Optimistic UI update
     setNewsletters(prev =>
       prev.map(nl => {
-        if (nl.id === id) {
-          const willArchive = !nl.is_archived;
-          return {
-            ...nl,
-            is_archived: willArchive,
-            expires_at: willArchive ? null : new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
-          };
+        if (nl.id !== id) return nl;
+        const next = { ...nl };
+        if (patch.isRead !== undefined) {
+          next.is_read = patch.isRead;
+          next.read_at = patch.isRead ? now : null;
         }
-        return nl;
+        if (patch.isArchived !== undefined) {
+          next.is_archived = patch.isArchived;
+          next.archived_at = patch.isArchived ? now : null;
+          next.expires_at = patch.isArchived
+            ? null
+            : new Date(new Date(nl.received_at).getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
+        }
+        return next;
       })
     );
 
     try {
-      const res = await fetch(`/api/newsletters/${id}/archive`, { method: 'POST' });
+      const res = await fetch(`/api/newsletters/${id}/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch)
+      });
       const data = await res.json();
       if (!data.success) {
         loadNewsletters(); // Revert on failure
@@ -449,7 +463,7 @@ export default function Home() {
                   newsletter={nl}
                   globalViewMode={viewMode}
                   theme={cardTheme}
-                  onToggleArchive={handleToggleArchive}
+                  onUpdateState={handleUpdateNewsletterState}
                 />
               );
             })}

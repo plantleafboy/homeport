@@ -1,9 +1,10 @@
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
-import { getInboxSourceForSync, insertNewsletter, updateInboxSyncStatus, getCategories, getNewsletterFilter, getSyncPeriodDays, updateNewsletterLabel } from './db';
+import { getInboxSourceForSync, insertNewsletter, updateInboxSyncStatus, getCategories, getNewsletterFilter, getSyncPeriodDays, updateNewsletterLabel, getNewsletterByDedupeKey, hasTombstone } from './db';
 import { classifyNewsletter, sanitizeOriginalHtml, extractCleanArticleHtml, calculateReadingTime } from './email-parser';
 import { shouldIncludeNewsletter } from './newsletter-filter';
 import { classifyNewsletterBatch, classifyNewsletterCategoryLocal, AIProvider } from './ai-theme';
+import { buildNewsletterIdentity, decideSyncAction } from './newsletter-identity';
 import { SyncResult } from '@/types';
 
 /**
@@ -52,36 +53,78 @@ export async function syncInboxSource(sourceId: string, provider?: AIProvider): 
         searchCriteria.since = sinceDate;
       }
 
+      type Envelope = {
+        subject?: string;
+        date?: Date;
+        from?: Array<{ name?: string; address?: string }>;
+      };
+
+      // Pass 1: envelopes only. This is enough to build the identity and skip
+      // read/archived/tombstoned messages before downloading their bodies.
+      const candidates: Array<{ uid: number; envelope: Envelope }> = [];
       for await (const message of client.fetch(searchCriteria, {
         uid: true,
-        envelope: true,
-        source: true,
-        bodyStructure: true
+        envelope: true
       })) {
         if (message.uid > highestUid) {
           highestUid = message.uid;
         }
+        if (message.envelope) {
+          candidates.push({ uid: message.uid, envelope: message.envelope as Envelope });
+        }
+      }
 
-        if (!message.source) continue;
+      for (const candidate of candidates) {
+        const envelope = candidate.envelope;
+        const fromEntry = envelope.from?.[0];
+        const fromAddress = fromEntry?.address || '';
+        const fromName = fromEntry?.name || fromAddress;
+        const subject = envelope.subject || 'Untitled Newsletter';
+        const publishedAt = envelope.date ? new Date(envelope.date).toISOString() : new Date().toISOString();
+
+        // Sender/subject rules run before the expensive body fetch.
+        if (!shouldIncludeNewsletter(filter, { from: fromAddress, subject })) continue;
+
+        const identity = buildNewsletterIdentity({
+          provider: 'imap',
+          publishedAt,
+          senderEmail: fromAddress,
+          subject
+        });
+        const existing = getNewsletterByDedupeKey(identity.dedupeKey);
+        const action = decideSyncAction({
+          existing,
+          tombstone: hasTombstone(identity.dedupeKey)
+        });
+        if (action === 'skip') continue;
+
+        // Pass 2: fetch the body only for new or updatable newsletters.
+        let fullMessage: { source?: Buffer } | null = null;
+        for await (const fetched of client.fetch({ uid: `${candidate.uid}` }, {
+          source: true,
+          bodyStructure: true
+        })) {
+          fullMessage = fetched;
+          break;
+        }
+
+        if (!fullMessage?.source) continue;
 
         try {
-          const parsed = await simpleParser(message.source);
-          const fromAddress = parsed.from?.value[0]?.address || '';
-          const fromName = parsed.from?.value[0]?.name || fromAddress;
-          const subject = parsed.subject || 'Untitled Newsletter';
+          const parsed = await simpleParser(fullMessage.source);
+          const fromAddressParsed = parsed.from?.value[0]?.address || fromAddress;
+          const fromNameParsed = parsed.from?.value[0]?.name || fromName;
+          const parsedSubject = parsed.subject || subject;
           const textContent = parsed.text || '';
           const htmlContent = parsed.html || (parsed.textAsHtml || '');
-
-          // Sender/subject rules run before the expensive parsing/classification.
-          if (!shouldIncludeNewsletter(filter, { from: fromAddress, subject })) continue;
 
           // Check if subscription mail
           const isSubscription = classifyNewsletter({
             headers: parsed.headers,
             text: textContent,
             html: htmlContent,
-            from: fromAddress,
-            subject
+            from: fromAddressParsed,
+            subject: parsedSubject
           }).isNewsletter;
 
           if (isSubscription) {
@@ -93,21 +136,21 @@ export async function syncInboxSource(sourceId: string, provider?: AIProvider): 
               .substring(0, 220);
 
             // Determine category using AI classification
-            const categoryId = classifyNewsletterCategoryLocal(subject, snippet, `${fromName} ${fromAddress}`, categories);
+            const categoryId = classifyNewsletterCategoryLocal(parsedSubject, snippet, `${fromNameParsed} ${fromAddressParsed}`, categories);
 
-            const receivedAt = (parsed.date || new Date()).toISOString();
+            const receivedAt = (parsed.date || new Date(publishedAt)).toISOString();
             const oneYearLater = new Date(new Date(receivedAt).getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
             const readingTimeMins = calculateReadingTime(textContent);
 
-            const newsletterId = `nl_${source.id}_${message.uid}`;
+            const newsletterId = existing?.id || `nl_${source.id}_${candidate.uid}`;
 
-            const { isNew } = insertNewsletter({
+            insertNewsletter({
               id: newsletterId,
               inbox_source_id: source.id,
               category_id: categoryId,
-              sender_name: fromName,
-              sender_email: fromAddress,
-              subject,
+              sender_name: fromNameParsed,
+              sender_email: fromAddressParsed,
+              subject: parsedSubject,
               snippet,
               received_at: receivedAt,
               raw_html: rawHtml,
@@ -118,11 +161,11 @@ export async function syncInboxSource(sourceId: string, provider?: AIProvider): 
               expires_at: oneYearLater
             });
 
-            if (isNew) newNewslettersCount++;
-            pendingLabels.push({ id: newsletterId, subject, snippet, sender: `${fromName} ${fromAddress}` });
+            newNewslettersCount++;
+            pendingLabels.push({ id: newsletterId, subject: parsedSubject, snippet, sender: `${fromNameParsed} ${fromAddressParsed}` });
           }
         } catch (msgErr) {
-          console.warn(`Failed parsing message UID ${message.uid}:`, msgErr);
+          console.warn(`Failed parsing message UID ${candidate.uid}:`, msgErr);
         }
       }
     } finally {
