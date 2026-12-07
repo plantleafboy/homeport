@@ -19,6 +19,12 @@ the source of truth for triage and implementation.
 > rebuilding the table, so `dedupe_key` is nullable at the schema level. The
 > migration backfills every row, the application always supplies it, and a
 > unique index enforces uniqueness where no legacy duplicates remain.
+>
+> **Feed amendment (2026-12-08).** Read state now removes a newsletter from the
+> main feed. The feed is the unread queue; read and archived newsletters live in
+> the "Read & Archived" view, where read-only rows appear as a compact title and
+> date list. User story 6 below ("read newsletters remain visible in the feed")
+> is superseded by issue #3.
 
 ---
 ## Problem Statement
