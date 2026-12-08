@@ -2,7 +2,6 @@
 
 import React from 'react';
 import { BookOpen, Check, Cloud } from 'lucide-react';
-import { ChineseCloudIcon } from './ChineseCloudIcon';
 
 interface NewsletterStatePillProps {
   isRead: boolean;
@@ -12,8 +11,8 @@ interface NewsletterStatePillProps {
 }
 
 /**
- * Read/archive control for an expanded card. The cloud is a static marker and
- * both actions stay visible for the whole time the card is open.
+ * Read/archive control for an expanded card. Both actions stay visible for the
+ * whole time the card is open.
  */
 export const NewsletterStatePill: React.FC<NewsletterStatePillProps> = ({
   isRead,
@@ -23,18 +22,7 @@ export const NewsletterStatePill: React.FC<NewsletterStatePillProps> = ({
 }) => {
   return (
     <div className="flex items-center">
-      <span
-        aria-hidden="true"
-        className={`z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border ${
-          isArchived
-            ? 'border-amber-300 bg-amber-50 text-amber-600 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300'
-            : 'border-stone-200 bg-white text-stone-400 dark:border-stone-700 dark:bg-stone-900'
-        }`}
-      >
-        <ChineseCloudIcon size={28} isArchived={isArchived} />
-      </span>
-
-      <div className="flex items-center overflow-hidden rounded-r-full border-y border-r border-stone-200 bg-white dark:border-stone-700 dark:bg-stone-900">
+      <div className="flex items-center overflow-hidden rounded-full border border-stone-200 bg-white dark:border-stone-700 dark:bg-stone-900">
         <button
           type="button"
           onClick={onToggleRead}
