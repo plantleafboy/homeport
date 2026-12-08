@@ -1,8 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
+import React from 'react';
 import { BookOpen, Check, Cloud } from 'lucide-react';
-import { usePopoverDismiss } from '@/lib/use-popover-dismiss';
 import { ChineseCloudIcon } from './ChineseCloudIcon';
 
 interface NewsletterStatePillProps {
@@ -13,8 +12,8 @@ interface NewsletterStatePillProps {
 }
 
 /**
- * Split-pill read/archive control for an expanded card. The cloud opens a
- * capsule with two independent segments; hover, focus and click all open it.
+ * Read/archive control for an expanded card. The cloud is a static marker and
+ * both actions stay visible for the whole time the card is open.
  */
 export const NewsletterStatePill: React.FC<NewsletterStatePillProps> = ({
   isRead,
@@ -22,44 +21,24 @@ export const NewsletterStatePill: React.FC<NewsletterStatePillProps> = ({
   onToggleRead,
   onToggleArchive
 }) => {
-  const [open, setOpen] = useState(false);
-  const { wrapperRef, onBlurCapture, onKeyDown } = usePopoverDismiss(open, setOpen);
-
   return (
-    <div
-      ref={wrapperRef}
-      className="flex items-center"
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-      onFocusCapture={() => setOpen(true)}
-      onBlurCapture={onBlurCapture}
-      onKeyDown={onKeyDown}
-    >
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-label="Read and archive options"
-        title={isArchived ? 'Archived permanently' : 'Read or archive this newsletter'}
-        onClick={() => setOpen(value => !value)}
-        className={`z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors ${
+    <div className="flex items-center">
+      <span
+        aria-hidden="true"
+        className={`z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border ${
           isArchived
             ? 'border-amber-300 bg-amber-50 text-amber-600 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300'
-            : 'border-stone-200 bg-white text-stone-400 hover:border-amber-300 hover:text-amber-600 dark:border-stone-700 dark:bg-stone-900 dark:hover:bg-stone-800'
+            : 'border-stone-200 bg-white text-stone-400 dark:border-stone-700 dark:bg-stone-900'
         }`}
       >
         <ChineseCloudIcon size={28} isArchived={isArchived} />
-      </button>
+      </span>
 
-      <div
-        className={`flex items-center overflow-hidden rounded-r-full border-y border-r transition-all duration-200 ${
-          open ? 'max-w-[240px] opacity-100' : 'max-w-0 border-transparent opacity-0'
-        } border-stone-200 bg-white dark:border-stone-700 dark:bg-stone-900`}
-      >
+      <div className="flex items-center overflow-hidden rounded-r-full border-y border-r border-stone-200 bg-white dark:border-stone-700 dark:bg-stone-900">
         <button
           type="button"
           onClick={onToggleRead}
           aria-pressed={isRead}
-          tabIndex={open ? 0 : -1}
           title={isRead ? 'Mark as unread' : 'Mark as read'}
           className={`flex items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-[11px] font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/50 ${
             isRead
@@ -78,7 +57,6 @@ export const NewsletterStatePill: React.FC<NewsletterStatePillProps> = ({
           type="button"
           onClick={onToggleArchive}
           aria-pressed={isArchived}
-          tabIndex={open ? 0 : -1}
           title={isArchived ? 'Remove from permanent archive' : 'Keep the full issue forever'}
           className={`flex items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-[11px] font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/50 ${
             isArchived
