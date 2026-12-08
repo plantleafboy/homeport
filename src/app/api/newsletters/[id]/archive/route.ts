@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { toggleArchive } from '@/lib/db';
+import { getNewsletterById, setNewsletterState } from '@/lib/db';
 
 export async function POST(
   request: NextRequest,
@@ -7,9 +7,17 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    const result = toggleArchive(id);
+    const current = getNewsletterById(id);
 
-    if (!result) {
+    if (!current) {
+      return NextResponse.json(
+        { success: false, error: 'Newsletter not found' },
+        { status: 404 }
+      );
+    }
+
+    const state = setNewsletterState(id, { isArchived: !current.is_archived });
+    if (!state) {
       return NextResponse.json(
         { success: false, error: 'Newsletter not found' },
         { status: 404 }
@@ -19,8 +27,8 @@ export async function POST(
     return NextResponse.json({
       success: true,
       id,
-      isArchived: result.isArchived,
-      expiresAt: result.expiresAt
+      isArchived: state.isArchived,
+      expiresAt: state.expiresAt
     });
   } catch (error) {
     console.error('Error toggling archive:', error);

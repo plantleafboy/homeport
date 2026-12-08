@@ -1,4 +1,4 @@
-import { getSetting, saveOAuthSource, updateOAuthTokens, getCategories, insertNewsletter, updateInboxSyncStatus, getNewsletterFilter, getSyncPeriodDays, getSyncMaxMessages, hasNewsletter, updateNewsletterLabel } from './db';
+import { getSetting, saveOAuthSource, updateOAuthTokens, getCategories, insertNewsletter, updateInboxSyncStatus, getNewsletterFilter, getSyncPeriodDays, getSyncMaxMessages, hasNewsletter, updateNewsletterLabel, getNewsletterSyncMatch } from './db';
 import { classifyNewsletter, sanitizeOriginalHtml, extractCleanArticleHtml, calculateReadingTime } from './email-parser';
 import { shouldIncludeNewsletter } from './newsletter-filter';
 import { classifyNewsletterBatch, classifyNewsletterCategoryLocal, AIProvider } from './ai-theme';
@@ -235,10 +235,35 @@ export async function syncGmailOAuthSource(source: InboxSource, provider?: AIPro
 
     for (const msgRef of messages) {
       try {
-        // Skip messages we already stored: re-syncing a long period should not
-        // re-download every body from the provider.
-        const newsletterId = `nl_gmail_${msgRef.id}`;
-        if (hasNewsletter(newsletterId)) continue;
+        // Fast path: the provider message id is already stored.
+        const providerNewsletterId = `nl_gmail_${msgRef.id}`;
+        if (hasNewsletter(providerNewsletterId)) continue;
+
+        // Fetch metadata first so a read/archived identity can be skipped before
+        // downloading the full body.
+        const metaRes = await fetch(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msgRef.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`,
+          { headers: { Authorization: `Bearer ${accessToken}` } }
+        );
+        if (!metaRes.ok) continue;
+        const meta = await metaRes.json();
+        const metaHeaders = new Map<string, string>();
+        for (const h of meta.payload?.headers || []) {
+          metaHeaders.set(h.name.toLowerCase(), h.value);
+        }
+
+        const metaSubject = metaHeaders.get('subject') || 'Untitled Newsletter';
+        const metaFrom = metaHeaders.get('from') || '';
+        const metaDate = metaHeaders.get('date') || new Date().toISOString();
+        const match = getNewsletterSyncMatch({
+          provider: 'gmail',
+          publishedAt: metaDate,
+          senderEmail: metaFrom,
+          subject: metaSubject
+        });
+        if (match.action === 'skip') continue;
+
+        const newsletterId = match.existing?.id || providerNewsletterId;
 
         const msgRes = await fetch(
           `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msgRef.id}?format=full`,
@@ -297,7 +322,7 @@ export async function syncGmailOAuthSource(source: InboxSource, provider?: AIPro
           const oneYearLater = new Date(new Date(receivedAt).getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
           const readingTimeMins = calculateReadingTime(bodyText || snippet);
 
-          const { isNew } = insertNewsletter({
+          insertNewsletter({
             id: newsletterId,
             inbox_source_id: source.id,
             category_id: categoryId,
@@ -311,10 +336,11 @@ export async function syncGmailOAuthSource(source: InboxSource, provider?: AIPro
             reading_time_mins: readingTimeMins,
             is_archived: false,
             archived_at: null,
+            dedupe_key: match.dedupeKey,
             expires_at: oneYearLater
           });
 
-          if (isNew) newCount++;
+          newCount++;
           pendingLabels.push({ id: newsletterId, subject, snippet, sender: `${senderName} ${senderEmail}` });
         }
       } catch (err) {
@@ -368,16 +394,27 @@ export async function syncOutlookOAuthSource(source: InboxSource, provider?: AIP
 
     for (const msg of messages) {
       try {
-        const newsletterId = `nl_ms_${msg.id}`;
-        if (hasNewsletter(newsletterId)) continue;
+        const providerNewsletterId = `nl_ms_${msg.id}`;
+        if (hasNewsletter(providerNewsletterId)) continue;
 
         const subject = msg.subject || 'Untitled Newsletter';
         const senderName = msg.from?.emailAddress?.name || 'Publisher';
         const senderEmail = msg.from?.emailAddress?.address || '';
-        const bodyContent = msg.body?.content || '';
-        const snippet = msg.bodyPreview || '';
+        const receivedAt = new Date(msg.receivedDateTime || Date.now()).toISOString();
 
         if (!shouldIncludeNewsletter(filter, { from: senderEmail, subject })) continue;
+
+        const match = getNewsletterSyncMatch({
+          provider: 'outlook',
+          publishedAt: receivedAt,
+          senderEmail,
+          subject
+        });
+        if (match.action === 'skip') continue;
+
+        const newsletterId = match.existing?.id || providerNewsletterId;
+        const bodyContent = msg.body?.content || '';
+        const snippet = msg.bodyPreview || '';
 
         const headerMap = new Map<string, string>();
         for (const header of msg.internetMessageHeaders || []) {
@@ -397,11 +434,10 @@ export async function syncOutlookOAuthSource(source: InboxSource, provider?: AIP
           const rawHtml = sanitizeOriginalHtml(bodyContent);
           const cleanHtml = extractCleanArticleHtml(bodyContent, snippet);
           const categoryId = classifyNewsletterCategoryLocal(subject, snippet, `${senderName} ${senderEmail}`, categories);
-          const receivedAt = new Date(msg.receivedDateTime || Date.now()).toISOString();
           const oneYearLater = new Date(new Date(receivedAt).getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
           const readingTimeMins = calculateReadingTime(snippet);
 
-          const { isNew } = insertNewsletter({
+          insertNewsletter({
             id: newsletterId,
             inbox_source_id: source.id,
             category_id: categoryId,
@@ -415,10 +451,11 @@ export async function syncOutlookOAuthSource(source: InboxSource, provider?: AIP
             reading_time_mins: readingTimeMins,
             is_archived: false,
             archived_at: null,
+            dedupe_key: match.dedupeKey,
             expires_at: oneYearLater
           });
 
-          if (isNew) newCount++;
+          newCount++;
           pendingLabels.push({ id: newsletterId, subject, snippet, sender: `${senderName} ${senderEmail}` });
         }
       } catch (err) {

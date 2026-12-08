@@ -9,7 +9,9 @@ import { SettingsModal } from '@/components/SettingsModal';
 import { ChineseCloudIcon } from '@/components/ChineseCloudIcon';
 import { HouseOfLettersIcon } from '@/components/HouseOfLettersIcon';
 import { Category, CategoryTheme, InboxSource, Newsletter, SyncResult, ViewMode } from '@/types';
-import { Inbox, Sparkles, RefreshCw, Filter, RotateCcw } from 'lucide-react';
+import { applyNewsletterState, getNewsletterPlacement, newsletterBelongsInView, NewsletterStatePatch, NewsletterView } from '@/lib/newsletter-state';
+import { formatNewsletterDate } from '@/lib/format-date';
+import { Inbox, Sparkles, RefreshCw, Filter, RotateCcw, ChevronDown, ChevronUp } from 'lucide-react';
 
 export default function Home() {
   const [newsletters, setNewsletters] = useState<Newsletter[]>([]);
@@ -34,7 +36,14 @@ export default function Home() {
   const [activeCategoryId, setActiveCategoryId] = useState<string>('all');
   const [viewMode, setViewMode] = useState<ViewMode>('themed');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [archivedOnly, setArchivedOnly] = useState<boolean>(false);
+  const [archiveView, setArchiveView] = useState<boolean>(false);
+  const [counts, setCounts] = useState<{
+    feed: number;
+    read: number;
+    archived: number;
+    archive: number;
+  }>({ feed: 0, read: 0, archived: 0, archive: 0 });
+  const [expandedReadId, setExpandedReadId] = useState<string | null>(null);
 
   // Sync & Notification state
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
@@ -86,9 +95,10 @@ export default function Home() {
       if (activeCategoryId !== 'all') {
         params.set('categoryId', activeCategoryId);
       }
-      if (archivedOnly) {
-        params.set('isArchived', 'true');
-      }
+      params.set('view', archiveView ? 'archive' : 'feed');
+      // The archive is a review surface: show the whole read list rather than
+      // hiding entries past the feed's first page.
+      params.set('limit', archiveView ? '200' : '50');
       if (searchQuery.trim()) {
         params.set('search', searchQuery.trim());
       }
@@ -104,11 +114,12 @@ export default function Home() {
       if (requestId !== newsletterRequestId.current) return;
       if (data.success) {
         setNewsletters(data.newsletters);
+        if (data.counts) setCounts(data.counts);
       }
     } catch (err) {
       console.error('Failed to load newsletters:', err);
     }
-  }, [activeCategoryId, archivedOnly, searchQuery]);
+  }, [activeCategoryId, archiveView, searchQuery]);
 
   const loadCategoriesAndThemes = useCallback(async () => {
     try {
@@ -250,25 +261,74 @@ export default function Home() {
     return counts;
   }, [newsletters]);
 
-  // Toggle Cloud Archive (permanent retention)
-  const handleToggleArchive = async (id: string) => {
-    // Optimistic UI update
+  // Update read/archived state for a newsletter
+  const handleUpdateNewsletterState = async (
+    id: string,
+    patch: NewsletterStatePatch
+  ) => {
+    const now = new Date().toISOString();
+    const current = newsletters.find(nl => nl.id === id);
+    if (!current) return;
+
+    const view: NewsletterView = archiveView ? 'archive' : 'feed';
+    const next = applyNewsletterState(
+      {
+        publishedAt: current.received_at,
+        isRead: Boolean(current.is_read),
+        readAt: current.read_at || null,
+        isArchived: current.is_archived,
+        archivedAt: current.archived_at,
+        expiresAt: current.expires_at
+      },
+      patch,
+      now
+    );
+    const before = getNewsletterPlacement(current);
+    const after = getNewsletterPlacement({
+      is_read: next.isRead,
+      is_archived: next.isArchived
+    });
+    const afterBelongs = newsletterBelongsInView(view, {
+      is_read: next.isRead,
+      is_archived: next.isArchived
+    });
+
+    // Optimistic UI update: patch the row, or drop it when it no longer
+    // belongs in the active view (read and archived rows leave the feed).
     setNewsletters(prev =>
-      prev.map(nl => {
-        if (nl.id === id) {
-          const willArchive = !nl.is_archived;
-          return {
-            ...nl,
-            is_archived: willArchive,
-            expires_at: willArchive ? null : new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
-          };
-        }
-        return nl;
+      prev.flatMap(nl => {
+        if (nl.id !== id) return [nl];
+        const updated = {
+          ...nl,
+          is_read: next.isRead,
+          read_at: next.readAt,
+          is_archived: next.isArchived,
+          archived_at: next.archivedAt,
+          expires_at: next.expiresAt
+        };
+        return afterBelongs ? [updated] : [];
       })
     );
 
+    if (!afterBelongs) {
+      setExpandedReadId(prev => (prev === id ? null : prev));
+    }
+
+    if (before !== after) {
+      setCounts(prev => ({
+        feed: prev.feed + Number(after === 'feed') - Number(before === 'feed'),
+        read: prev.read + Number(after === 'read') - Number(before === 'read'),
+        archived: prev.archived + Number(after === 'archived') - Number(before === 'archived'),
+        archive: prev.archive + Number(after !== 'feed') - Number(before !== 'feed')
+      }));
+    }
+
     try {
-      const res = await fetch(`/api/newsletters/${id}/archive`, { method: 'POST' });
+      const res = await fetch(`/api/newsletters/${id}/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch)
+      });
       const data = await res.json();
       if (!data.success) {
         loadNewsletters(); // Revert on failure
@@ -304,7 +364,9 @@ export default function Home() {
 
   const activeCategory = categories.find(c => c.id === activeCategoryId);
   const activeTheme = activeCategoryId !== 'all' ? themes[activeCategoryId] : undefined;
-  const archivedCount = newsletters.filter(n => n.is_archived).length;
+  const archivedCards = newsletters.filter(nl => getNewsletterPlacement(nl) === 'archived');
+  const readNewsletters = newsletters.filter(nl => getNewsletterPlacement(nl) === 'read');
+  const visibleCount = archiveView ? counts.archive : counts.feed;
   const totalAvailableSources = sources.length + 1; // +1 for sample
   const isFilteringSources = activeSourceIds.length < totalAvailableSources;
 
@@ -320,9 +382,12 @@ export default function Home() {
         refreshProvider={refreshProvider}
         isRefreshing={isSyncing}
         onOpenSettings={() => setIsSettingsOpen(true)}
-        archivedOnly={archivedOnly}
-        onToggleArchivedOnly={() => setArchivedOnly(!archivedOnly)}
-        archivedCount={archivedCount}
+        archiveView={archiveView}
+        onToggleArchiveView={() => {
+          setArchiveView(value => !value);
+          setExpandedReadId(null);
+        }}
+        archiveCount={counts.archive}
         sources={sources}
         activeSourceIds={activeSourceIds}
         onToggleSource={handleToggleSource}
@@ -386,15 +451,15 @@ export default function Home() {
         <div className="flex items-center justify-between pt-5 pb-3 text-xs text-stone-500 dark:text-stone-400">
           <div className="flex items-center gap-2">
             <span className="font-medium text-stone-800 dark:text-stone-200">
-              {archivedOnly ? 'Cloud Archive' : activeCategory ? activeCategory.name : 'All Subscriptions'}
+              {archiveView ? 'Read & Archived' : activeCategory ? activeCategory.name : 'All Subscriptions'}
             </span>
             <span>•</span>
-            <span>{newsletters.length} {newsletters.length === 1 ? 'publication' : 'publications'}</span>
+            <span>{visibleCount} {visibleCount === 1 ? 'publication' : 'publications'}</span>
           </div>
 
           <div className="flex items-center gap-1.5 text-[11px] text-stone-400">
             <ChineseCloudIcon size={16} isArchived={false} className="!p-0" />
-            <span>Click cloud on article to archive past 1 year</span>
+            <span>{archiveView ? 'Read items expire after 1 year; archived items stay forever' : 'Click the cloud on an article to read or archive it'}</span>
           </div>
         </div>
 
@@ -419,16 +484,16 @@ export default function Home() {
               </>
             ) : (
               <>
-                <ChineseCloudIcon size={52} isArchived={archivedOnly} className="mb-3 text-stone-300 dark:text-stone-700" />
+                <ChineseCloudIcon size={52} isArchived={archiveView} className="mb-3 text-stone-300 dark:text-stone-700" />
                 <h3 className="text-base font-serif font-bold text-stone-800 dark:text-stone-200 mb-1">
-                  {archivedOnly ? 'No archived newsletters yet' : 'No newsletters found'}
+                  {archiveView ? 'Nothing read or archived yet' : 'No newsletters found'}
                 </h3>
                 <p className="text-xs text-stone-500 dark:text-stone-400 max-w-sm mb-5 leading-relaxed">
-                  {archivedOnly
-                    ? 'Click the Chinese Auspicious Cloud icon on any newsletter in your feed to preserve it permanently in your cloud archive.'
+                  {archiveView
+                    ? 'Mark a newsletter as read to move it here, or archive it to keep the full issue forever. Read items expire after one year.'
                     : 'Connect your Gmail or Outlook account via OAuth in Settings, or select another category stream.'}
                 </p>
-                {!archivedOnly && (
+                {!archiveView && (
                   <button
                     onClick={() => setIsSettingsOpen(true)}
                     className="px-4 py-2 rounded-full bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900 text-xs font-semibold hover:opacity-90 transition-opacity"
@@ -437,6 +502,77 @@ export default function Home() {
                   </button>
                 )}
               </>
+            )}
+          </div>
+        ) : archiveView ? (
+          <div className="space-y-4">
+            {archivedCards.length > 0 && (
+              <section className="space-y-4">
+                <div className="flex items-center justify-between px-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-stone-400">
+                  <span>Archived</span>
+                  <span className="font-mono">{counts.archived}</span>
+                </div>
+                {archivedCards.map(nl => {
+                  const cardTheme = nl.category_id ? themes[nl.category_id] : undefined;
+                  return (
+                    <NewsletterCard
+                      key={nl.id}
+                      newsletter={nl}
+                      globalViewMode={viewMode}
+                      theme={cardTheme}
+                      onUpdateState={handleUpdateNewsletterState}
+                    />
+                  );
+                })}
+              </section>
+            )}
+
+            {readNewsletters.length > 0 && (
+              <section className="pt-2">
+                <div className="flex items-center justify-between px-1 pb-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-stone-400">
+                  <span>Read</span>
+                  <span className="font-mono">{counts.read}</span>
+                </div>
+                <div className="divide-y divide-stone-100 dark:divide-stone-800 rounded-xl border border-stone-200/70 dark:border-stone-800/80 bg-white dark:bg-stone-900">
+                  {readNewsletters.map(nl => {
+                    const expanded = expandedReadId === nl.id;
+                    const cardTheme = nl.category_id ? themes[nl.category_id] : undefined;
+                    return (
+                      <div key={nl.id}>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedReadId(expanded ? null : nl.id)}
+                          aria-expanded={expanded}
+                          className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-stone-50 dark:hover:bg-stone-800/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-500/50"
+                        >
+                          <span className="min-w-0 flex-1 truncate text-sm font-medium text-stone-800 dark:text-stone-100">
+                            {nl.subject}
+                          </span>
+                          <span className="shrink-0 font-mono text-[11px] text-stone-400">
+                            {formatNewsletterDate(nl.received_at)}
+                          </span>
+                          {expanded ? (
+                            <ChevronUp className="h-4 w-4 shrink-0 text-stone-400" />
+                          ) : (
+                            <ChevronDown className="h-4 w-4 shrink-0 text-stone-400" />
+                          )}
+                        </button>
+                        {expanded && (
+                          <div className="px-2 pb-2 sm:px-4">
+                            <NewsletterCard
+                              newsletter={nl}
+                              globalViewMode={viewMode}
+                              theme={cardTheme}
+                              onUpdateState={handleUpdateNewsletterState}
+                              defaultExpanded
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
             )}
           </div>
         ) : (
@@ -449,7 +585,7 @@ export default function Home() {
                   newsletter={nl}
                   globalViewMode={viewMode}
                   theme={cardTheme}
-                  onToggleArchive={handleToggleArchive}
+                  onUpdateState={handleUpdateNewsletterState}
                 />
               );
             })}

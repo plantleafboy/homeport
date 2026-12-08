@@ -87,38 +87,3 @@ export const ChineseCloudIcon: React.FC<ChineseCloudIconProps> = ({
     </svg>
   );
 };
-
-export interface ChineseCloudButtonProps {
-  isArchived: boolean;
-  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
-  size?: number | string;
-  className?: string;
-  title?: string;
-}
-
-/**
- * Dedicated interactive Button wrapping the Chinese Cloud icon for archiving articles.
- */
-export const ChineseCloudButton: React.FC<ChineseCloudButtonProps> = ({
-  isArchived,
-  onClick,
-  size = 30,
-  className = '',
-  title = isArchived ? 'Archived permanently' : 'Archive to prevent 1-year deletion'
-}) => {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      title={title}
-      aria-label={title}
-      className={`group relative inline-flex items-center justify-center p-1.5 rounded-full transition-all duration-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/50 ${
-        isArchived
-          ? 'text-amber-500 bg-amber-500/10 hover:bg-amber-500/20 shadow-xs'
-          : 'text-stone-400 hover:text-amber-600 hover:bg-stone-100 dark:hover:bg-stone-800'
-      } ${className}`}
-    >
-      <ChineseCloudIcon size={size} isArchived={isArchived} />
-    </button>
-  );
-};
