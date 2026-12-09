@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Mail, Plus, Trash2, Key, Check, AlertCircle, Info, ExternalLink, ShieldCheck, Sparkles, Filter } from 'lucide-react';
 import { InboxSource } from '@/types';
+import { PERMANENT_EXCLUDE_KEYWORDS } from '@/lib/newsletter-filter';
 import { ChineseCloudIcon } from './ChineseCloudIcon';
 
 interface SettingsModalProps {
@@ -766,6 +767,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </div>
               </div>
+
+              <p className="text-[10px] text-stone-400 -mt-1">
+                Always excluded: {PERMANENT_EXCLUDE_KEYWORDS.join(', ')}.
+              </p>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
