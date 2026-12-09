@@ -238,12 +238,6 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
       >
         {isExpanded ? (
           <div className="flex items-center gap-2">
-            <NewsletterStatePill
-              isRead={Boolean(newsletter.is_read)}
-              isArchived={newsletter.is_archived}
-              onToggleRead={() => onUpdateState(newsletter.id, { isRead: !newsletter.is_read })}
-              onToggleArchive={() => onUpdateState(newsletter.id, { isArchived: !newsletter.is_archived })}
-            />
             <button
               onClick={() => setIsExpanded(false)}
               aria-label="Collapse article"
@@ -252,6 +246,12 @@ export const NewsletterCard: React.FC<NewsletterCardProps> = ({
             >
               <ChevronUp className="w-4 h-4" />
             </button>
+            <NewsletterStatePill
+              isRead={Boolean(newsletter.is_read)}
+              isArchived={newsletter.is_archived}
+              onToggleRead={() => onUpdateState(newsletter.id, { isRead: !newsletter.is_read })}
+              onToggleArchive={() => onUpdateState(newsletter.id, { isArchived: !newsletter.is_archived })}
+            />
           </div>
         ) : (
           <button
