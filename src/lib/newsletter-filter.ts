@@ -19,6 +19,30 @@ export const EMPTY_NEWSLETTER_FILTER: NewsletterFilter = {
   excludeKeywords: []
 };
 
+/**
+ * Account and job-alert boilerplate that should never reach the feed.
+ * These are applied on top of the user's saved exclusions and cannot be
+ * removed from Settings.
+ */
+export const PERMANENT_EXCLUDE_KEYWORDS = [
+  'confirm your email',
+  'finish setting',
+  'new login',
+  'new sign-in',
+  'thanks for subscribing',
+  'jobs from'
+] as const;
+
+/** Merges the permanent exclusions into a user filter without duplicates. */
+export function withPermanentExclusions(filter: NewsletterFilter): NewsletterFilter {
+  return {
+    ...filter,
+    excludeKeywords: [
+      ...new Set([...PERMANENT_EXCLUDE_KEYWORDS, ...filter.excludeKeywords])
+    ]
+  };
+}
+
 export function parseFilterList(raw: string | null | undefined): string[] {
   if (!raw) return [];
   return raw

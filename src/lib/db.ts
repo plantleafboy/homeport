@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import fs from 'node:fs';
 import { Category, CategoryTheme, InboxSource, Newsletter } from '@/types';
-import { buildNewsletterFilterSql, parseFilterList, NewsletterFilter } from './newsletter-filter';
+import { buildNewsletterFilterSql, parseFilterList, withPermanentExclusions, NewsletterFilter } from './newsletter-filter';
 import { applyNewsletterState, buildNewsletterViewClause, decideSyncAction, chooseDuplicateKeeper, NewsletterState, NewsletterStatePatch, NewsletterView, SyncDecision } from './newsletter-state';
 import { buildNewsletterIdentity, NewsletterIdentityInput, NewsletterProvider } from './newsletter-identity';
 
@@ -1011,12 +1011,12 @@ export function setSetting(key: string, value: string): void {
 
 /** Sender/subject rules used both when syncing and when reading the feed. */
 export function getNewsletterFilter(): NewsletterFilter {
-  return {
+  return withPermanentExclusions({
     includeSenders: parseFilterList(getSetting('newsletter_include_senders')),
     excludeSenders: parseFilterList(getSetting('newsletter_exclude_senders')),
     includeKeywords: parseFilterList(getSetting('newsletter_include_keywords')),
     excludeKeywords: parseFilterList(getSetting('newsletter_exclude_keywords'))
-  };
+  });
 }
 
 const ALLOWED_SYNC_PERIODS = [7, 30, 90, 180];
